@@ -36,6 +36,11 @@ export function relativeText(change: { relative: number | null }) {
 export const changeTone = (change: { absolute: number | null }) => (change.absolute ?? 0) < 0 ? 'down'
   : (change.absolute ?? 0) > 0 ? 'up' : 'neutral'
 
+/** Keep Chinese prose from running into an ASCII-ending label such as 子 ASIN. */
+export function inlineLabel(label: string) {
+  return /[A-Za-z0-9]$/.test(label) ? label + ' ' : label
+}
+
 export const presenceText: Record<Product['presence'], string> = {
   both: '两期均有',
   current_only: '仅本期',

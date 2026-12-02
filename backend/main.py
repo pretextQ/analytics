@@ -15,13 +15,13 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .analysis import (
-    _declines, analysis_summary, dashboard_view, default_config, entity_rows,
-    joined_series, primary_metric, query_entities,
+    _declines, analysis_summary, batch_compatibility, dashboard_view, default_config,
+    entity_rows, joined_series, primary_metric, query_entities,
 )
-from .models import Report
+from .models import Period, Report
 from .reports import (
     MAX_FILE_BYTES, TEMPLATES, PeriodInput, ReportTemplate, ReportValidationError,
-    UnknownTemplateError, demo_report, issue, parse_report, template_for,
+    UnknownTemplateError, comparison_warnings, demo_report, issue, parse_report, template_for,
 )
 from .export import comparison_csv, joined_csv
 from .storage import DashboardStore
@@ -89,6 +89,24 @@ class EntityQuery(BaseModel):
     metric: str | None = Field(default=None, max_length=64)
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=50, ge=1, le=200)
+
+
+class SaveBatchPayload(BaseModel):
+    """Store one period of a preview so it can be reused later."""
+
+    model_config = ConfigDict(extra="forbid")
+    preview_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    period: Literal["current", "previous"] = "current"
+
+
+class BatchSavePayload(BaseModel):
+    """Create a dashboard from two stored batches."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    current_batch: str = Field(min_length=1, max_length=64)
+    previous_batch: str = Field(min_length=1, max_length=64)
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    config: ChartConfig = Field(default_factory=ChartConfig)
 
 
 class SavePayload(BaseModel):
@@ -234,6 +252,54 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
             }
             for item in TEMPLATES.values()
         ]}
+
+    @app.get("/api/batches")
+    def list_batches() -> dict:
+        return {"batches": storage.batches()}
+
+    @app.get("/api/batches/{batch_id}")
+    def get_batch(batch_id: str) -> dict:
+        saved = storage.batch(batch_id)
+        if saved is None:
+            raise _error(404, "找不到该报表批次。")
+        return {key: value for key, value in saved.items() if key != "period"}
+
+    @app.post("/api/batches", status_code=201)
+    def save_batch(payload: SaveBatchPayload) -> dict:
+        """Store one period of a preview as a reusable batch."""
+
+        report = previews.get(payload.preview_id)
+        if report is None:
+            raise _error(404, "预览已过期，请重新导入或载入模拟数据。")
+        batch_id = storage.save_batch(report, payload.period)
+        return storage.batch(batch_id) | {"id": batch_id}
+
+    @app.post("/api/dashboards/from-batches", status_code=201)
+    def save_from_batches(payload: BatchSavePayload) -> dict:
+        """Build a dashboard from two batches, e.g. this week plus a stored one."""
+
+        current = storage.batch(payload.current_batch)
+        previous = storage.batch(payload.previous_batch)
+        if current is None or previous is None:
+            raise _error(404, "找不到所选报表批次。")
+        problems = batch_compatibility(current, previous)
+        if problems:
+            raise _error(422, "两张报表无法对比：" + "；".join(problems) + "。")
+        template = template_for(current["template"])
+        report = Report(
+            template.key, current["site"], current["currency"],
+            current["is_demo"] or previous["is_demo"],
+            current["period"], previous["period"],
+            {"current": current["fields"], "previous": previous["fields"]},
+            comparison_warnings(current["period"], previous["period"], template),
+        )
+        updates = _check_metric(payload.config.model_dump(exclude_none=True), template)
+        config = {**default_config(template), **updates}
+        dashboard = storage.save_from_batches(
+            payload.current_batch, payload.previous_batch, report,
+            payload.name or template.name, config,
+        )
+        return dashboard
 
     @app.get("/api/dashboards")
     def list_dashboards() -> dict:

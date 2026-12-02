@@ -595,6 +595,19 @@ def parse_report(
         raise ReportValidationError(errors)
 
     current, previous = periods["current"], periods["previous"]
+    return Report(
+        template.key, site, currency, is_demo, current, previous, fields,
+        comparison_warnings(current, previous, template),
+    )
+
+
+def comparison_warnings(current: Period, previous: Period, template: ReportTemplate) -> list[str]:
+    """Warnings that depend on both periods together.
+
+    Building a dashboard from stored batches must produce exactly the same
+    warnings as parsing the same files, so both paths call this function.
+    """
+
     entity_label = inline_label(template.entity.label)
     current_keys = {row.entity for row in current.rows}
     previous_keys = {row.entity for row in previous.rows}
@@ -611,7 +624,7 @@ def parse_report(
                 warnings.append(
                     f"{label}有 {blank} 个{entity_label}的{spec.label}因分母为 0 而显示为无值。"
                 )
-    return Report(template.key, site, currency, is_demo, current, previous, fields, warnings)
+    return warnings
 
 
 DEMO_FILES = {

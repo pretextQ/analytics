@@ -5,7 +5,7 @@ import { api } from './api'
 import { ChangeChart, CompareChart, CompositionChart, DualAxisChart, TrendChart } from './Charts'
 import { EntityTable } from './EntityTable'
 import { ErrorNotice } from './ImportFlow'
-import { changeTone, metricText, periodText, presenceText, productName, ratioText, relativeText, signedText, specOf } from './format'
+import { changeTone, inlineLabel, metricText, periodText, presenceText, productName, ratioText, relativeText, signedText, specOf } from './format'
 
 type ReportProps = { report: Dashboard; onProduct: (entity: string) => void }
 
@@ -76,7 +76,7 @@ function Findings({ declines, declineCount, declineLoss, onProduct, spec, entity
     <section className="card">
       <p className="section-kicker">下滑归纳</p>
       <h2>{lead && totalLoss > 0
-        ? '前 ' + largest.length + ' 个' + entityLabel + '贡献了 ' + ratioText(largestLoss / totalLoss) + ' 的下滑'
+        ? '前 ' + largest.length + ' 个' + inlineLabel(entityLabel) + '贡献了 ' + ratioText(largestLoss / totalLoss) + ' 的下滑'
         : '本期没有' + (spec?.label ?? '指标') + '下滑的' + entityLabel}</h2>
       {lead && <><p>{spec?.label}下降的 {declineCount} 个{entityLabel}合计减少 {metricText(spec, totalLoss)}。</p>
         <ul className="loss-list">{largest.map(product => <li key={product.entity}>

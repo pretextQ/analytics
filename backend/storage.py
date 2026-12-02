@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from datetime import date, timezone
@@ -41,7 +42,9 @@ CREATE TABLE IF NOT EXISTS dashboards (
     previous_row_count INTEGER NOT NULL,
     fields JSON NOT NULL,
     warnings JSON NOT NULL,
-    config JSON NOT NULL
+    config JSON NOT NULL,
+    current_batch VARCHAR,
+    previous_batch VARCHAR
 );
 CREATE TABLE IF NOT EXISTS report_entities (
     dashboard_id VARCHAR NOT NULL,
@@ -68,11 +71,59 @@ CREATE TABLE IF NOT EXISTS report_metrics (
     value BIGINT NOT NULL,
     PRIMARY KEY (dashboard_id, period, entity, day, metric)
 );
+CREATE TABLE IF NOT EXISTS batches (
+    id VARCHAR PRIMARY KEY,
+    template VARCHAR NOT NULL,
+    site VARCHAR NOT NULL,
+    currency VARCHAR NOT NULL,
+    start_date DATE NOT NULL,
+    "end_date" DATE NOT NULL,
+    filename VARCHAR NOT NULL,
+    row_count INTEGER NOT NULL,
+    fingerprint VARCHAR NOT NULL,
+    is_demo BOOLEAN NOT NULL,
+    fields JSON NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (fingerprint)
+);
+CREATE TABLE IF NOT EXISTS batch_entities (
+    batch_id VARCHAR NOT NULL,
+    entity VARCHAR NOT NULL,
+    day DATE NOT NULL,
+    title VARCHAR NOT NULL,
+    parent VARCHAR NOT NULL,
+    PRIMARY KEY (batch_id, entity, day)
+);
+CREATE TABLE IF NOT EXISTS batch_metrics (
+    batch_id VARCHAR NOT NULL,
+    entity VARCHAR NOT NULL,
+    day DATE NOT NULL,
+    metric VARCHAR NOT NULL,
+    value BIGINT NOT NULL,
+    PRIMARY KEY (batch_id, entity, day, metric)
+);
 """
 # Rows from a period-aggregated template have no individual day. They use
 # this sentinel so the primary key stays non-null; it never reaches the API.
 PERIOD_SENTINEL = "0001-01-01"
 LEGACY_METRICS = ("sales_cents", "units", "sessions")
+
+
+def fingerprint(report_period, template: str, site: str, currency: str) -> str:
+    """Identify a batch by what it contains, so a re-upload is recognised.
+
+    Hashing the parsed rows rather than the file bytes means a re-export with
+    different quoting or column order still matches, while a corrected report
+    that changes any value does not.
+    """
+
+    digest = hashlib.sha256()
+    digest.update(f"{template}|{site}|{currency}|{report_period.start}|{report_period.end}".encode())
+    for row in sorted(report_period.rows, key=lambda item: (item.entity, item.day or date.min)):
+        digest.update(f"|{row.entity}|{row.day or ''}|{row.title}|{row.parent_asin}".encode())
+        for key in sorted(row.metrics):
+            digest.update(f"|{key}={row.metrics[key]}".encode())
+    return digest.hexdigest()
 
 
 def data_directory() -> Path:
@@ -160,6 +211,7 @@ class DashboardStore:
         DashboardStore._ensure_day_column(connection, "report_entities")
         DashboardStore._ensure_day_column(connection, "report_metrics")
         connection.execute(SCHEMA)
+        DashboardStore._ensure_batch_columns(connection)
         DashboardStore._migrate_legacy(connection)
 
     @staticmethod
@@ -200,6 +252,20 @@ class DashboardStore:
         except Exception:
             connection.execute("ROLLBACK")
             raise
+
+    @staticmethod
+    def _ensure_batch_columns(connection) -> None:
+        """Add the batch references to a dashboards table that predates them."""
+
+        existing = {
+            row[0] for row in connection.execute(
+                "SELECT column_name FROM information_schema.columns"
+                " WHERE table_schema = current_schema() AND table_name = 'dashboards'"
+            ).fetchall()
+        }
+        for column in ("current_batch", "previous_batch"):
+            if column not in existing:
+                connection.execute(f"ALTER TABLE dashboards ADD COLUMN {column} VARCHAR")
 
     @staticmethod
     def _has_table(connection, name: str) -> bool:
@@ -305,6 +371,215 @@ class DashboardStore:
                             )
                     connection.execute("COMMIT")
                     saved = self._load(connection, dashboard_id)
+        return self._view(saved)
+
+    # -- batches -------------------------------------------------------
+    #
+    # A batch is one imported period: a template, a date range and the
+    # normalised rows. Dashboards reference two of them, which lets a new
+    # week reuse last week's upload instead of importing it again.
+
+    def save_batch(self, report: Report, period: str) -> str:
+        """Store one period as a reusable batch and return its id.
+
+        Re-importing identical content returns the existing batch, so the
+        same file uploaded twice does not accumulate duplicates.
+        """
+
+        chosen = report.current if period == "current" else report.previous
+        print_key = fingerprint(chosen, report.template, report.site, report.currency)
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with duckdb.connect(str(self.path)) as connection:
+                self._prepare(connection)
+                existing = connection.execute(
+                    "SELECT id FROM batches WHERE fingerprint = ?", [print_key],
+                ).fetchone()
+                if existing is not None:
+                    return existing[0]
+                batch_id = uuid4().hex
+                connection.execute("BEGIN TRANSACTION")
+                connection.execute(
+                    """
+                    INSERT INTO batches (id, template, site, currency, start_date,
+                        "end_date", filename, row_count, fingerprint, is_demo, fields)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        batch_id, report.template, report.site, report.currency,
+                        chosen.start, chosen.end, chosen.filename, len(chosen.rows),
+                        print_key, report.is_demo, json.dumps(report.fields.get(period, [])),
+                    ],
+                )
+                self._write_rows(connection, "batch", batch_id, chosen.rows)
+                connection.execute("COMMIT")
+        return batch_id
+
+    @staticmethod
+    def _write_rows(connection, kind: str, owner_id: str, rows: list[ProductRow],
+                    period: str = "current") -> None:
+        """Write one period's rows into the batch or dashboard tables."""
+
+        entities, metrics_table = f"{kind}_entities", f"{kind}_metrics"
+        if kind == "batch":
+            placeholders, parameters = "?", [owner_id]
+        else:
+            placeholders, parameters = "?, ?", [owner_id, period]
+        if rows:
+            connection.execute(
+                f"""
+                INSERT INTO {entities}
+                SELECT {placeholders}, unnest(?::VARCHAR[]), unnest(?::DATE[]),
+                       unnest(?::VARCHAR[]), unnest(?::VARCHAR[])
+                """,
+                parameters + [
+                    [row.entity for row in rows],
+                    [row.day or date.min for row in rows],
+                    [row.title for row in rows],
+                    [row.parent_asin for row in rows],
+                ],
+            )
+            metric_keys, entity_ids, days, values = [], [], [], []
+            for row in rows:
+                for metric, value in row.metrics.items():
+                    metric_keys.append(metric)
+                    entity_ids.append(row.entity)
+                    days.append(row.day or date.min)
+                    values.append(value)
+            if metric_keys:
+                connection.execute(
+                    f"""
+                    INSERT INTO {metrics_table}
+                    SELECT {placeholders}, unnest(?::VARCHAR[]), unnest(?::DATE[]),
+                           unnest(?::VARCHAR[]), unnest(?::BIGINT[])
+                    """,
+                    parameters + [entity_ids, days, metric_keys, values],
+                )
+
+    def batch_usage(self, batch_id: str) -> int:
+        """How many dashboards currently reference a batch."""
+
+        with self._lock:
+            if not self.path.exists():
+                return 0
+            with duckdb.connect(str(self.path)) as connection:
+                self._prepare(connection)
+                row = connection.execute(
+                    "SELECT count(*) FROM dashboards WHERE current_batch = ? OR previous_batch = ?",
+                    [batch_id, batch_id],
+                ).fetchone()
+        return row[0]
+
+    def batches(self) -> list[dict]:
+        with self._lock:
+            if not self.path.exists():
+                return []
+            with duckdb.connect(str(self.path)) as connection:
+                self._prepare(connection)
+                rows = connection.execute(
+                    """
+                    SELECT id, template, site, currency, start_date, "end_date",
+                           filename, row_count, is_demo, created_at AT TIME ZONE 'UTC'
+                    FROM batches ORDER BY start_date DESC, created_at DESC
+                    """
+                ).fetchall()
+        return [
+            {
+                "id": row[0], "template": row[1], "site": row[2], "currency": row[3],
+                "start": row[4].isoformat(), "end": row[5].isoformat(),
+                "filename": row[6], "row_count": row[7], "is_demo": row[8],
+                "created_at": row[9].isoformat(),
+                "template_name": TEMPLATES[row[1]].name if row[1] in TEMPLATES else row[1],
+            }
+            for row in rows
+        ]
+
+    def batch(self, batch_id: str) -> dict | None:
+        with self._lock:
+            if not self.path.exists():
+                return None
+            with duckdb.connect(str(self.path)) as connection:
+                self._prepare(connection)
+                saved = self._load_batch(connection, batch_id)
+        return saved
+
+    @staticmethod
+    def _load_batch(connection, batch_id: str) -> dict | None:
+        header = connection.execute(
+            """
+            SELECT id, template, site, currency, start_date, "end_date", filename,
+                   row_count, is_demo, fields
+            FROM batches WHERE id = ?
+            """,
+            [batch_id],
+        ).fetchone()
+        if header is None:
+            return None
+        rows: dict[tuple[str, date], list] = {}
+        for entity, day, title, parent in connection.execute(
+            "SELECT entity, day, title, parent FROM batch_entities WHERE batch_id = ? ORDER BY entity, day",
+            [batch_id],
+        ).fetchall():
+            rows[(entity, day)] = [title, parent, {}]
+        for entity, day, metric, value in connection.execute(
+            "SELECT entity, day, metric, value FROM batch_metrics WHERE batch_id = ?", [batch_id],
+        ).fetchall():
+            rows[(entity, day)][2][metric] = value
+        period = Period(
+            header[4], header[5], header[6],
+            [
+                ProductRow(entity, title, parent, metrics, None if day == date.min else day)
+                for (entity, day), (title, parent, metrics) in sorted(
+                    rows.items(), key=lambda item: (item[0][0], item[0][1] or date.min)
+                )
+            ],
+        )
+        return {
+            "id": header[0], "template": header[1], "site": header[2], "currency": header[3],
+            "start": header[4].isoformat(), "end": header[5].isoformat(),
+            "filename": header[6], "row_count": header[7], "is_demo": header[8],
+            "fields": json.loads(header[9]), "period": period,
+        }
+
+    def save_from_batches(
+        self, current_id: str, previous_id: str, report: Report, name: str, config: dict,
+    ) -> dict:
+        """Write a dashboard that references two existing batches.
+
+        The rows are copied into the dashboard tables so an existing dashboard
+        keeps working even if a batch is removed later, and the header records
+        which batches it came from.
+        """
+
+        dashboard_id = uuid4().hex
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with duckdb.connect(str(self.path)) as connection:
+                self._prepare(connection)
+                connection.execute("BEGIN TRANSACTION")
+                connection.execute(
+                    """
+                    INSERT INTO dashboards (
+                        id, name, template, site, currency, is_demo,
+                        current_start, current_end, current_filename, current_row_count,
+                        previous_start, previous_end, previous_filename, previous_row_count,
+                        fields, warnings, config, current_batch, previous_batch
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        dashboard_id, name, report.template, report.site, report.currency, report.is_demo,
+                        report.current.start, report.current.end, report.current.filename,
+                        len(report.current.rows),
+                        report.previous.start, report.previous.end, report.previous.filename,
+                        len(report.previous.rows),
+                        json.dumps(report.fields), json.dumps(report.warnings), json.dumps(config),
+                        current_id, previous_id,
+                    ],
+                )
+                self._write_rows(connection, "report", dashboard_id, report.current.rows, "current")
+                self._write_rows(connection, "report", dashboard_id, report.previous.rows, "previous")
+                connection.execute("COMMIT")
+                saved = self._load(connection, dashboard_id)
         return self._view(saved)
 
     def report(self, dashboard_id: str) -> Report | None:

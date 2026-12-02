@@ -102,6 +102,19 @@ export type EntityPage = {
   primary_metric: string
 }
 
+export type Batch = {
+  id: string
+  template: string
+  template_name: string
+  site: string
+  currency: string
+  start: string
+  end: string
+  filename: string
+  row_count: number
+  is_demo: boolean
+  created_at: string
+}
 export type LinkSummary = { id: string; dashboard_id: string; name: string; template: string }
 export type Joined = {
   left: Dashboard
@@ -204,6 +217,15 @@ export const api = {
   ),
   exportJoined: (id: string, other: string) => download(
     '/dashboards/' + encodeURIComponent(id) + '/joined/' + encodeURIComponent(other) + '/export',
+  ),
+  batches: () => request<{ batches: Batch[] }>('/batches'),
+  saveBatch: (previewId: string, period: PeriodKey) => request<Batch>('/batches', json('POST', {
+    preview_id: previewId, period,
+  })),
+  fromBatches: (current: string, previous: string, name: string) => request<Dashboard>(
+    '/dashboards/from-batches', json('POST', {
+      current_batch: current, previous_batch: previous, name: name.trim() || undefined,
+    }),
   ),
   links: (id: string) => request<{ links: LinkSummary[] }>('/dashboards/' + encodeURIComponent(id) + '/links'),
   link: (id: string, other: string) => request<{ id: string }>(

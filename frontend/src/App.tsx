@@ -1,16 +1,21 @@
 import { useEffect, useState } from 'react'
 import type { ChartConfig, Dashboard, DashboardSummary, Joined, LinkSummary, Product } from './api'
 import { api } from './api'
+import { BatchLibrary } from './BatchLibrary'
 import { ErrorNotice, ImportFlow } from './ImportFlow'
 import { Explore, Linked, Overview, ProductDetail } from './ReportViews'
 
-type Page = 'dashboard' | 'import' | 'explore' | 'product' | 'linked'
+type Page = 'dashboard' | 'import' | 'explore' | 'product' | 'linked' | 'library'
 const nav = [
   { page: 'dashboard', label: '分析看板' },
   { page: 'import', label: '导入 CSV' },
+  { page: 'library', label: '报表库' },
   { page: 'explore', label: '数据探索' },
 ] as const
-const pageLabels = { dashboard: '分析看板', import: '导入 CSV', explore: '数据探索', product: '商品详情', linked: '报表关联' }
+const pageLabels = {
+  dashboard: '分析看板', import: '导入 CSV', explore: '数据探索',
+  product: '商品详情', linked: '报表关联', library: '报表库',
+}
 
 function url(page: Page, id?: string, entity?: string) {
   return '#/' + [page, id, entity].filter(Boolean).map(value => encodeURIComponent(value!)).join('/')
@@ -18,7 +23,8 @@ function url(page: Page, id?: string, entity?: string) {
 
 function readRoute(): { page: Page; id?: string; entity?: string } {
   const [page, id, entity] = window.location.hash.slice(2).split('/')
-  if (page === 'import' || page === 'explore' || page === 'product' || page === 'dashboard' || page === 'linked') {
+  if (page === 'import' || page === 'explore' || page === 'product' || page === 'dashboard'
+    || page === 'linked' || page === 'library') {
     try {
       return { page, id: id && decodeURIComponent(id), entity: entity && decodeURIComponent(entity) }
     } catch {
@@ -52,7 +58,7 @@ export function App() {
   const selectedId = route.id || saved?.[0]?.id
   const selected = report?.id === selectedId ? report : undefined
   const links = loadedLinks?.dashboardId === selectedId ? loadedLinks?.items : undefined
-  const onImportPage = route.page === 'import'
+  const onImportPage = route.page === 'import' || route.page === 'library'
   const linkedWith = route.page === 'linked' ? route.entity : undefined
   const currentLink = links?.find(item => item.dashboard_id === linkedWith)
   const pairResult = linkedResult?.leftId === selectedId && linkedResult?.rightId === linkedWith
@@ -208,7 +214,7 @@ export function App() {
         {nav.map(item => {
           const active = page === item.page || (page === 'product' && item.page === 'dashboard')
           return <a key={item.page} className={active ? 'active' : ''} aria-current={active ? 'page' : undefined}
-            href={url(item.page, item.page === 'import' ? undefined : selectedId)}>
+            href={url(item.page, item.page === 'import' || item.page === 'library' ? undefined : selectedId)}>
             <span className={'nav-icon ' + item.page} aria-hidden="true" />{item.label}
           </a>
         })}
@@ -225,7 +231,9 @@ export function App() {
         {page !== 'import' && selected?.is_demo && <span className="chip demo">示例数据</span>}
       </div>
       <main className="content">
-        {page === 'import' ? <ImportFlow onSave={onSave} /> : serviceError ? <>
+        {page === 'import' ? <ImportFlow onSave={onSave} />
+          : page === 'library' ? <BatchLibrary onOpen={onSave} />
+          : serviceError ? <>
           <ErrorNotice error={serviceError} />
           <div className="title-actions">
             <button className="button" onClick={() => setRetry(value => value + 1)}>重试</button>

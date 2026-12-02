@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from 'react'
 import type { DragEvent, FormEvent } from 'react'
 import { ApiError, api } from './api'
 import type { Dashboard, DatePeriod, PeriodKey, Preview, TemplateInfo } from './api'
+import { SaveBatchAction } from './BatchLibrary'
 import { metricText, periodText } from './format'
 
 type Entry = DatePeriod & { file: File | null }
@@ -185,6 +186,11 @@ export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) 
             </tr>)}</tbody>
           </table>
         </div>
+      </details>}
+      {preview && <details className="preview-data">
+        <summary>存入报表库（可选）</summary>
+        <p className="table-note">保存单期报表，下次只需上传新的一期，对照期直接从报表库选取。</p>
+        <SaveBatchAction preview={preview} />
       </details>}
       {preview && preview.warnings.length > 0 && <section className="notice" aria-label="预览提示">
         <strong>预览提示</strong><ul>{preview.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>

@@ -186,6 +186,26 @@ try {
   await page.getByRole('searchbox').fill('');
   await waitForRows(8);
 
+  // Store both periods in the report library, then rebuild the comparison
+  // from the library instead of uploading the files again.
+  await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
+  await page.getByRole('button', { name: '使用示例数据' }).click();
+  await page.getByText('字段已识别').first().waitFor();
+  await page.getByText('存入报表库（可选）').click();
+  await page.getByRole('button', { name: '存入本期报表' }).click();
+  await page.getByRole('button', { name: '本期已存入' }).waitFor();
+  await page.getByRole('button', { name: '存入对照期报表' }).click();
+  await page.getByRole('button', { name: '对照期已存入' }).waitFor();
+  await page.getByRole('navigation').getByRole('link', { name: '报表库', exact: true }).click();
+  await page.getByRole('heading', { name: '用两份报表生成看板' }).waitFor();
+  await page.getByLabel('本期报表').selectOption({ index: 1 });
+  await page.getByLabel('对照期报表').selectOption({ index: 1 });
+  await page.getByLabel('看板名称').fill('报表库复用');
+  await page.getByRole('button', { name: '生成看板' }).click();
+  await page.getByRole('heading', { name: '报表库复用', exact: true }).waitFor();
+  assert.ok(await page.getByText('$5,399.16').first().isVisible(),
+    'a dashboard built from stored batches must match a direct import');
+
   await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
   await page.getByLabel('报表模板').selectOption({ label: '亚马逊美国站广告活动周报' });
   await page.getByRole('button', { name: /使用(?:示例|模拟)数据/ }).click();
@@ -195,7 +215,7 @@ try {
   await page.getByText(/广告花费/).first().waitFor();
   await page.getByText(/ACOS/).first().waitFor();
   await page.getByRole('heading', { name: /广告活动 明细/ }).waitFor();
-  assert.equal((await saved()).length, 2, 'ads dashboard was not saved');
+  assert.equal((await saved()).length, 3, 'ads dashboard was not saved');
   await page.getByRole('link', { name: '数据探索' }).click();
   await page.getByRole('button', { name: '点击量' }).click();
   await page.waitForResponse((response) => response.url().endsWith('/config') && response.ok());
@@ -236,7 +256,7 @@ try {
   ], 'previous sales must stay on the corresponding calendar day after a missing date');
   assert.equal(trendData.missing, '—');
   assert.equal(trendData.zero, '$0.00');
-  assert.equal((await saved()).length, 3, 'daily dashboard was not saved');
+  assert.equal((await saved()).length, 4, 'daily dashboard was not saved');
 
   await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
   await page.getByLabel('报表模板').selectOption({ label: '亚马逊美国站每日库存' });
@@ -245,7 +265,7 @@ try {
   await page.getByRole('button', { name: /保存.*(?:看板|报表)|生成看板/ }).click();
   await page.getByRole('heading', { name: /^亚马逊美国站每日库存/ }).waitFor();
   const allBoards = await saved();
-  assert.equal(allBoards.length, 4, 'inventory dashboard was not saved');
+  assert.equal(allBoards.length, 5, 'inventory dashboard was not saved');
   const stockBoard = allBoards.find(item => item.template === 'amazon-us-inventory-v1');
   assert.ok(stockBoard, 'inventory dashboard was not found');
   assert.equal(await page.getByRole('button', { name: /关联「(?:重命名核对|亚马逊美国站广告活动周报)/ }).count(), 0,

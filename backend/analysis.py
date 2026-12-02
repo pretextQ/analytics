@@ -5,7 +5,7 @@ from fractions import Fraction
 from typing import Optional
 
 from .models import EMPTY_METRICS, Period, ProductRow, Report, inline_label
-from .reports import Diagnostics, ReportTemplate, template_for
+from .reports import TEMPLATES, Diagnostics, ReportTemplate, template_for
 
 RULES_VERSION = "amazon-us-v1"
 DECLINE_THRESHOLD = Fraction(-1, 10)
@@ -405,6 +405,46 @@ def dashboard_view(report: Report, name: str, config: dict, template: ReportTemp
 
 SUMMARY_TOP = 8
 COMPOSITION_TOP = 5
+def _as_date(value) -> date:
+    return value if isinstance(value, date) else date.fromisoformat(str(value))
+
+
+def _template_name(key: str) -> str:
+    return TEMPLATES[key].name if key in TEMPLATES else key
+
+
+def batch_compatibility(current: dict, previous: dict) -> list[str]:
+    """Reasons two batches cannot form a comparison; empty means they can.
+
+    Each check names the two values so the message can say which side is which
+    instead of only reporting that something did not match. Dates may arrive
+    as ISO strings from the API or as dates from storage.
+    """
+
+    problems = []
+    current = {**current, "start": _as_date(current["start"]), "end": _as_date(current["end"])}
+    previous = {**previous, "start": _as_date(previous["start"]), "end": _as_date(previous["end"])}
+    if current["template"] != previous["template"]:
+        problems.append(
+            f"报表模板不一致（{_template_name(current['template'])} 与 "
+            f"{_template_name(previous['template'])}）"
+        )
+    for label, key in (("站点", "site"), ("币种", "currency")):
+        if current[key] != previous[key]:
+            problems.append(f"{label}不一致（{current[key]} 与 {previous[key]}）")
+    if current["start"] > current["end"]:
+        problems.append("本期结束日期早于开始日期")
+    if previous["start"] > previous["end"]:
+        problems.append("对照期结束日期早于开始日期")
+    if previous["end"] >= current["start"]:
+        problems.append(
+            f"两期日期重叠（对照期结束于 {previous['end']}，本期始于 {current['start']}）"
+        )
+    elif (current["end"] - current["start"]) != (previous["end"] - previous["start"]):
+        problems.append("两期长度不同，无法逐项对比")
+    return problems
+
+
 PRESENCE_FILTERS = {"all", "decline", "current_only", "previous_only"}
 SORT_FIELDS = {"current", "change", "relative", "entity", "title"}
 
