@@ -1,0 +1,280 @@
+from __future__ import annotations
+
+import csv
+import io
+import re
+import unicodedata
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path, PureWindowsPath
+
+from .models import Period, ProductRow, Report
+
+MAX_FILE_BYTES = 12 * 1024 * 1024
+MAX_ROWS = 20_000
+MAX_ERRORS = 30
+MAX_INTEGER = 9_007_199_254_740_991
+INTEGER_PATTERN = r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)"
+MONEY_PATTERN = re.compile(
+    rf"(?:(US\$|USD|\$)\s*)?({INTEGER_PATTERN})(?:\.([0-9]{{1,2}}))?(?:\s*(USD))?",
+    re.IGNORECASE,
+)
+US_MARKETPLACES = {"us", "usa", "amazon.com", "united states", "amazon us", "atvpdkikx0der", "美国", "美国站"}
+USD_CURRENCIES = {"usd", "$", "us$"}
+
+
+@dataclass(frozen=True)
+class Field:
+    key: str
+    label: str
+    required: bool
+    aliases: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ReportTemplate:
+    key: str
+    name: str
+    site: str
+    currency: str
+    fields: tuple[Field, ...]
+
+
+AMAZON_US = ReportTemplate(
+    key="amazon-us-sales-traffic-v1",
+    name="亚马逊美国站商品周报",
+    site="US",
+    currency="USD",
+    fields=(
+        Field("asin", "子 ASIN", True, ("(Child) ASIN", "Child ASIN", "子 ASIN", "（子）ASIN", "（子 ASIN）")),
+        Field("sales_cents", "订购商品销售额", True, ("Ordered Product Sales", "订购商品销售额", "已订购商品销售额")),
+        Field("units", "订购件数", True, ("Units Ordered", "订购件数", "已订购商品数量", "已订购件数")),
+        Field("sessions", "商品会话数", True, ("Sessions - Total", "Sessions", "会话数 - 总计", "会话数 – 总计", "商品会话数", "会话数")),
+        Field("title", "商品名称", False, ("Title", "Product Title", "商品名称", "标题")),
+        Field("parent_asin", "父 ASIN", False, ("(Parent) ASIN", "Parent ASIN", "父 ASIN", "（父）ASIN", "（父 ASIN）")),
+        Field("site", "站点", False, ("Marketplace", "Marketplace ID", "站点", "商城")),
+        Field("currency", "币种", False, ("Currency", "Currency Code", "币种", "货币")),
+    ),
+)
+
+
+@dataclass(frozen=True)
+class PeriodInput:
+    start: date
+    end: date
+    filename: str
+    contents: bytes
+
+
+class ReportValidationError(ValueError):
+    def __init__(self, errors: list[dict]):
+        super().__init__("报表校验失败，请修正后重新预览。")
+        self.errors = errors[:MAX_ERRORS]
+
+
+def issue(period: str, message: str, *, row: int | None = None, field: str | None = None) -> dict:
+    details = {"period": period, "message": message}
+    if row is not None:
+        details["row"] = row
+    if field is not None:
+        details["field"] = field
+    return details
+
+
+def _header_key(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).replace("–", "-").replace("—", "-")
+    return " ".join(normalized.casefold().split())
+
+
+def _decode(contents: bytes) -> str:
+    if contents.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return contents.decode("utf-16")
+    try:
+        return contents.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return contents.decode("cp1252")
+
+
+def _read_csv(contents: bytes, period: str) -> tuple[list[str], list[list[str]], list[int]]:
+    if len(contents) > MAX_FILE_BYTES:
+        raise ReportValidationError([issue(period, "文件超过 12 MB，请缩小导出范围。")])
+    try:
+        decoded = _decode(contents)
+    except UnicodeDecodeError:
+        raise ReportValidationError([issue(period, "无法读取文件编码，请重新导出 UTF-8 CSV。")]) from None
+    if "\x00" in decoded:
+        raise ReportValidationError([issue(period, "文件包含无效字符，请确认是 CSV。")])
+    reader = csv.reader(io.StringIO(decoded, newline=""), strict=True)
+    try:
+        headers = [item.strip() for item in next(reader, [])]
+        if not headers:
+            raise ReportValidationError([issue(period, "CSV 为空，请导出包含表头和商品数据的报表。")])
+        rows, row_numbers, errors = [], [], []
+        for values in reader:
+            if not any(value.strip() for value in values):
+                continue
+            if len(values) != len(headers):
+                errors.append(issue(period, f"预期 {len(headers)} 列，实际 {len(values)} 列。含逗号的值需要双引号。", row=reader.line_num))
+                if len(errors) >= MAX_ERRORS:
+                    break
+                continue
+            rows.append(values)
+            row_numbers.append(reader.line_num)
+            if len(rows) > MAX_ROWS:
+                errors.append(issue(period, f"单个 CSV 最多支持 {MAX_ROWS:,} 个商品。"))
+                break
+        if errors:
+            raise ReportValidationError(errors)
+    except csv.Error as error:
+        raise ReportValidationError([issue(period, f"CSV 格式错误（{error}）。", row=reader.line_num)]) from None
+    return headers, rows, row_numbers
+
+
+def _map_fields(headers: list[str], template: ReportTemplate, period: str) -> tuple[list[dict], dict]:
+    mapped = {}
+    confirm_fields = []
+    errors = []
+    header_keys = [_header_key(item) for item in headers]
+    for field in template.fields:
+        aliases = {_header_key(value) for value in field.aliases}
+        matches = [index for index, name in enumerate(header_keys) if name in aliases]
+        if len(matches) > 1:
+            errors.append(issue(period, f"找到多个候选列（{'、'.join(headers[i] for i in matches)}），请保留其中一列。", field=field.label))
+        elif matches:
+            mapped[field.key] = matches[0]
+        elif field.required:
+            errors.append(issue(period, f"缺少必需列，请检查表头是否包含 {field.aliases[0]}。", field=field.label))
+        confirm_fields.append({
+            "key": field.key, "label": field.label, "required": field.required,
+            "header": headers[matches[0]] if len(matches) == 1 else None,
+        })
+    if errors:
+        raise ReportValidationError(errors)
+    return confirm_fields, mapped
+
+
+def _integer(value: str) -> int:
+    if not re.fullmatch(INTEGER_PATTERN, value):
+        raise ValueError("请填写非负整数，例如 1234 或 1,234。")
+    digits = value.replace(",", "")
+    if len(digits.lstrip("0")) > 16:
+        raise ValueError("数值过大。")
+    number = int(digits.lstrip("0") or "0")
+    if number > MAX_INTEGER:
+        raise ValueError("数值过大。")
+    return number
+
+
+def _money(value: str) -> int:
+    match = MONEY_PATTERN.fullmatch(value)
+    if not match or (match[1] and match[4]):
+        raise ValueError("请填写非负 USD 金额，最多两位小数，例如 $1,234.56。")
+    cents = _integer(match[2]) * 100 + int((match[3] or "").ljust(2, "0"))
+    if cents > MAX_INTEGER:
+        raise ValueError("金额过大。")
+    return cents
+
+
+def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) -> tuple[Period, list[dict]]:
+    import pandas as pd
+
+    headers, input_rows, row_numbers = _read_csv(source.contents, period)
+    confirm_fields, mapped = _map_fields(headers, template, period)
+    if not input_rows:
+        raise ReportValidationError([issue(period, "没有可分析的商品行。")])
+    raw = pd.DataFrame(input_rows, index=row_numbers, columns=range(len(headers)))
+    columns = {
+        field.key: raw[mapped[field.key]].str.strip() if field.key in mapped else ""
+        for field in template.fields
+    }
+    values = pd.DataFrame(columns, index=raw.index)
+    values["asin"] = values["asin"].str.upper()
+    duplicate_rows = values["asin"].duplicated(keep="first")
+    first_rows = values.loc[~duplicate_rows].reset_index().set_index("asin")["index"].to_dict()
+    errors: list[dict] = []
+    rows: list[ProductRow] = []
+    field_labels = {field.key: field.label for field in template.fields}
+    for record in values.itertuples():
+        row_number = int(record.Index)
+        if not re.fullmatch(r"[A-Z0-9]{10}", record.asin):
+            errors.append(issue(period, "子 ASIN 必须是 10 位字母或数字。", row=row_number, field=field_labels["asin"]))
+        elif duplicate_rows.at[row_number]:
+            errors.append(issue(period, f"{record.asin} 与第 {first_rows[record.asin]} 行重复，请导出按子 ASIN 汇总的报表。", row=row_number, field=field_labels["asin"]))
+        if record.site and _header_key(record.site) not in US_MARKETPLACES:
+            errors.append(issue(period, "此模板只接受美国站报表。", row=row_number, field=field_labels["site"]))
+        if record.currency and _header_key(record.currency) not in USD_CURRENCIES:
+            errors.append(issue(period, "两期报表都必须使用 USD。", row=row_number, field=field_labels["currency"]))
+
+        parsed = {}
+        for key, parse in (("sales_cents", _money), ("units", _integer), ("sessions", _integer)):
+            try:
+                parsed[key] = parse(getattr(record, key))
+            except ValueError as error:
+                errors.append(issue(period, str(error), row=row_number, field=field_labels[key]))
+        if len(errors) >= MAX_ERRORS:
+            break
+        if len(parsed) == 3:
+            rows.append(ProductRow(record.asin, record.title, record.parent_asin.upper(), **parsed))
+    if errors:
+        raise ReportValidationError(errors)
+    for key in ("sales_cents", "units", "sessions"):
+        if sum(getattr(row, key) for row in rows) > MAX_INTEGER:
+            errors.append(issue(period, "列合计过大，请检查导出数据。", field=field_labels[key]))
+    if errors:
+        raise ReportValidationError(errors)
+    filename = PureWindowsPath(source.filename).name or f"{period}.csv"
+    return Period(source.start, source.end, filename, rows), confirm_fields
+
+
+def parse_report(
+    current_input: PeriodInput,
+    previous_input: PeriodInput,
+    *,
+    site: str,
+    currency: str,
+    is_demo: bool = False,
+    template: ReportTemplate = AMAZON_US,
+) -> Report:
+    errors = []
+    if site != template.site or currency != template.currency:
+        errors.append(issue("both", "此模板仅接受亚马逊美国站 USD 报表。", field="站点与币种"))
+    for key, period_input in (("current", current_input), ("previous", previous_input)):
+        if period_input.start > period_input.end:
+            errors.append(issue(key, "结束日期须为开始日期当天或之后。", field="日期范围"))
+    if not errors:
+        if (current_input.end - current_input.start) != (previous_input.end - previous_input.start):
+            errors.append(issue("both", "两期长度必须相同，开始和结束日期均计入周期。", field="日期范围"))
+        if previous_input.end >= current_input.start:
+            errors.append(issue("both", "上期结束日期必须早于本期开始日期，两期不可重叠。", field="日期范围"))
+    if errors:
+        raise ReportValidationError(errors)
+
+    periods, fields = {}, {}
+    for key, period_input in (("current", current_input), ("previous", previous_input)):
+        try:
+            periods[key], fields[key] = _parse_period(period_input, template, key)
+        except ReportValidationError as error:
+            errors.extend(error.errors)
+    if errors:
+        raise ReportValidationError(errors)
+
+    current, previous = periods["current"], periods["previous"]
+    current_asins, previous_asins = {row.asin for row in current.rows}, {row.asin for row in previous.rows}
+    warnings = []
+    if current_asins != previous_asins:
+        warnings.append(f"仅本期出现 {len(current_asins - previous_asins)} 个商品，仅上期出现 {len(previous_asins - current_asins)} 个商品。缺少的一期在加总时按 0 处理。")
+    for label, period in (("本期", current), ("上期", previous)):
+        zero_sessions = sum(row.sessions == 0 for row in period.rows)
+        if zero_sessions:
+            warnings.append(f"{label}有 {zero_sessions} 个商品会话数为 0，其单位会话销量比显示为无值。")
+    return Report(template.key, site, currency, is_demo, current, previous, fields, warnings)
+
+
+def demo_report() -> Report:
+    directory = Path(__file__).resolve().parent.parent / "samples"
+    current, previous = directory / "amazon-us-current.csv", directory / "amazon-us-previous.csv"
+    return parse_report(
+        PeriodInput(date(2026, 11, 23), date(2026, 11, 29), current.name, current.read_bytes()),
+        PeriodInput(date(2026, 11, 16), date(2026, 11, 22), previous.name, previous.read_bytes()),
+        site="US", currency="USD", is_demo=True,
+    )

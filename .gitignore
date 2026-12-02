@@ -1,0 +1,34 @@
+# Local data and imported reports
+[Ll]anshu.duckdb*
+*.duckdb
+*.duckdb.wal
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+[Dd]ata/
+*.[cC][sS][vV]
+*.tsv
+*.xlsx
+*.xls
+!samples/amazon-us-current.csv
+!samples/amazon-us-previous.csv
+
+# Credentials and local settings
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12
+
+# Python and Node
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+dist/
+*.tsbuildinfo
+npm-debug.log*
+/.verify-*

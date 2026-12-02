@@ -1,0 +1,154 @@
+import { useEffect, useRef } from 'react'
+import { BarChart, PieChart } from 'echarts/charts'
+import { AriaComponent, GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
+import { init, use } from 'echarts/core'
+import type { EChartsType } from 'echarts/core'
+import type { EChartsOption } from 'echarts'
+import { CanvasRenderer } from 'echarts/renderers'
+import type { ChartMetric, Product } from './api'
+import { metricText, productName, signedText } from './format'
+
+use([BarChart, PieChart, AriaComponent, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
+
+const green = '#33735b'
+const lightGreen = '#a7b683'
+const red = '#a34f46'
+const palette = [green, '#7aa288', '#aab97d', '#c8c996', '#738a75', '#c4a075', '#b3c5b8', '#d8dfd8']
+const textStyle = { fontFamily: 'Segoe UI, Microsoft YaHei UI, sans-serif', color: '#46594e' }
+const tooltip = { confine: true, renderMode: 'richText' as const, backgroundColor: '#172d25',
+  borderWidth: 0, textStyle: { color: '#fff', fontSize: 12 } }
+const grid = { left: 8, right: 16, bottom: 8, top: 18, containLabel: true }
+const valueAxis = { type: 'value' as const, axisLabel: { color: '#5f7067' },
+  splitLine: { lineStyle: { color: '#e4ebe5' } } }
+const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 })
+
+function categoryAxis(products: Product[]) {
+  const labels = new Map(products.map(product => [product.asin, productName(product)]))
+  return { type: 'category' as const, inverse: true, data: products.map(p => p.asin),
+    axisLabel: { formatter: (asin: string) => labels.get(asin) ?? asin, width: 100, overflow: 'truncate' as const },
+    axisTick: { show: false }, axisLine: { lineStyle: { color: '#dce4dc' } } }
+}
+
+function salesAxisLabel(cents: number) {
+  return (cents < 0 ? '−' : '') + '$' + compact.format(Math.abs(cents) / 100)
+}
+
+type ChartProps = { option: EChartsOption; label: string; onProduct: (asin: string) => void }
+
+function Chart({ option, label, onProduct }: ChartProps) {
+  const container = useRef<HTMLDivElement>(null)
+  const instance = useRef<EChartsType>()
+  const select = useRef(onProduct)
+  select.current = onProduct
+
+  useEffect(() => {
+    if (!container.current) return
+    const chart = init(container.current)
+    instance.current = chart
+    chart.on('click', (event) => {
+      const data = event.data as { asin?: string } | undefined
+      if (data?.asin) select.current(data.asin)
+    })
+    const observer = new ResizeObserver(() => chart.resize())
+    observer.observe(container.current)
+    return () => {
+      observer.disconnect()
+      chart.dispose()
+      instance.current = undefined
+    }
+  }, [])
+
+  useEffect(() => {
+    const defaults = { aria: { enabled: true }, textStyle, animation: false }
+    instance.current?.setOption(option.baseOption
+      ? { ...option, baseOption: { ...defaults, ...option.baseOption } }
+      : { ...defaults, ...option }, true)
+  }, [option])
+
+  return <div className="chart" role="img" aria-label={label} ref={container} />
+}
+
+export function ChangeChart({ products, onProduct }: { products: Product[]; onProduct: ChartProps['onProduct'] }) {
+  const rows = [...products].sort((a, b) =>
+    Math.abs(b.changes.sales_cents.absolute ?? 0) - Math.abs(a.changes.sales_cents.absolute ?? 0),
+  ).slice(0, 8)
+  return <Chart label="各子 ASIN 的两期销售额变化条形图" onProduct={onProduct} option={{
+    tooltip: { ...tooltip, trigger: 'item', valueFormatter: (value) => signedText('sales_cents', Number(value)) },
+    grid,
+    xAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: salesAxisLabel } },
+    yAxis: categoryAxis(rows),
+    series: [{
+      type: 'bar', barMaxWidth: 20,
+      data: rows.map(product => {
+        const delta = product.changes.sales_cents.absolute ?? 0
+        return { value: delta, name: productName(product), asin: product.asin,
+          itemStyle: { color: delta < 0 ? red : green, borderRadius: 3 } }
+      }),
+    }],
+  }} />
+}
+
+export function CompositionChart({ products, metric, onProduct }: {
+  products: Product[]
+  metric: ChartMetric
+  onProduct: ChartProps['onProduct']
+}) {
+  const key = metric === 'sales' ? 'sales_cents' : 'units'
+  const sorted = [...products].filter(p => p.current[key] > 0).sort((a, b) => b.current[key] - a.current[key])
+  const top = sorted.slice(0, 5).map(p => ({ name: p.asin, value: p.current[key], asin: p.asin }))
+  const remaining = sorted.slice(5).reduce((sum, p) => sum + p.current[key], 0)
+  const names = new Map(sorted.map(p => [p.asin, productName(p)]))
+  const label = (name: string) => names.get(name) ?? name
+  const values = remaining > 0 ? [...top, { name: '其他商品', value: remaining }] : top
+  const total = sorted.reduce((sum, p) => sum + p.current[key], 0)
+  if (!values.length) return <div className="chart-empty">本期暂无可展示的构成数据</div>
+  return <div className="composition">
+    <Chart label="本期商品指标构成环形图" onProduct={onProduct} option={{
+      baseOption: {
+        color: palette,
+        legend: { type: 'scroll', orient: 'vertical', right: 1, top: 'middle', width: '40%', icon: 'circle',
+          selectedMode: false, formatter: label, textStyle: { color: textStyle.color, width: 110, overflow: 'truncate' } },
+        tooltip: { ...tooltip, trigger: 'item', formatter: (parameter) => {
+          if (Array.isArray(parameter) || !parameter.name) return ''
+          return label(parameter.name) + '\n' + metricText(key, Number(parameter.value)) + ' · ' + parameter.percent + '%'
+        } },
+        series: [{
+          type: 'pie', radius: ['48%', '74%'], center: ['30%', '50%'], data: values,
+          label: { show: false }, itemStyle: { borderColor: '#fff', borderWidth: 2 },
+        }],
+      },
+      media: [{
+        query: { maxWidth: 420 },
+        option: {
+          legend: { orient: 'horizontal', left: 'center', right: 'auto', top: 'auto', bottom: 0, width: '92%' },
+          series: [{ center: ['50%', '44%'] }],
+        },
+      }],
+    }} />
+    <div className="composition-total"><small>本期合计</small><strong>{metricText(key, total)}</strong></div>
+  </div>
+}
+
+export function CompareChart({ products, metric, onProduct }: {
+  products: Product[]
+  metric: ChartMetric
+  onProduct: ChartProps['onProduct']
+}) {
+  const key = metric === 'sales' ? 'sales_cents' : 'units'
+  const rows = [...products].sort((a, b) => b.current[key] - a.current[key]).slice(0, 8)
+  const makeData = (period: 'current' | 'previous') =>
+    rows.map(p => ({ name: productName(p), value: p[period][key], asin: p.asin }))
+  return <Chart label="按子 ASIN 对比两期指标的条形图" onProduct={onProduct} option={{
+    color: [lightGreen, green],
+    grid: { ...grid, bottom: 28 },
+    legend: { bottom: 1 },
+    tooltip: { ...tooltip, trigger: 'axis', triggerOn: 'mousemove',
+      valueFormatter: (value) => metricText(key, Number(value)) },
+    xAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: metric === 'sales' ? salesAxisLabel : '{value}' } },
+    yAxis: categoryAxis(rows),
+    series: [
+      { name: '对照期', type: 'bar', barMaxWidth: 15, data: makeData('previous') },
+      { name: '本期', type: 'bar', barMaxWidth: 15, data: makeData('current') },
+    ],
+  }} />
+}

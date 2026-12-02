@@ -1,0 +1,76 @@
+# 览数
+
+览数在 Windows 本机比较亚马逊美国站的两期商品销售及流量报表。前端使用 React、TypeScript、Vite 和 Apache ECharts，后端使用 Python 3.11、FastAPI、pandas 和 DuckDB。
+
+## Windows 本地启动
+
+准备 64 位 Python 3.11 和 Node.js 22。打开两个 PowerShell 窗口，分别启动后端和前端。
+
+**窗口一 · 后端**
+
+```powershell
+Set-Location D:\projects\analytics
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+
+如果已安装 Python 3.11，而 `py -3.11 --version` 无法识别它，请用 Python 3.11 的 `python.exe` 执行 `-m venv .venv`。后续命令直接调用虚拟环境中的 Python。
+
+**窗口二 · 前端**
+
+```powershell
+Set-Location D:\projects\analytics\frontend
+npm.cmd ci
+npm.cmd run dev
+```
+
+打开 [览数](http://127.0.0.1:5173)。前端将 `/api` 请求转发至本机的 8000 端口。关闭任一服务时，在对应窗口按 `Ctrl+C`。
+
+## 导入和保存
+
+1. 选择两份美国站、美元计价、按子 ASIN 导出的销售及流量 CSV，填写各自的起止日期。日期包含首尾两天，上期须早于本期，两期必须等长且彼此不重叠。
+2. 点击**预览报表**，核对来源文件、日期、字段识别和两期指标。检查通过后点击**保存并生成看板**，随后可从看板查看商品详情和数据探索。
+3. 也可以选择**使用示例数据**，预览仓库自带的两个模拟周期。界面会标注示例数据，可按相同流程保存。
+
+模板需要子 ASIN、商品会话数、订购件数和已订购商品销售额。对应的英文列名为 `(Child) ASIN`、`Sessions - Total`、`Units Ordered` 和 `Ordered Product Sales`。商品标题和父 ASIN 可用于补充明细。优先使用 UTF-8 格式的亚马逊原始导出，也支持带 BOM 的 UTF-16 和 Windows-1252。
+
+本模板采用美元。销售额按整数分计算，商品按子 ASIN 对齐。仅在一期出现的商品仍会显示在明细中。零会话时单位会话销量比显示为无可计算值。整体单位会话销量比用合计件数除以合计会话数。排查建议基于指标变化列出可观察到的现象与需要进一步核查的原因。
+
+DuckDB 默认路径是 `%LOCALAPPDATA%\Lanshu\lanshu.duckdb`。点击保存后，数据库会保存规范化后的报表数据、来源文件名、站点、日期、指标口径及图表设置。真实报表和本地数据库应保留在本机。
+
+可在启动后端前设置 `LANSHU_DATA_DIR` 来覆盖数据目录。重启时使用相同目录即可读取之前保存的看板。
+
+```powershell
+$env:LANSHU_DATA_DIR = 'D:\LanshuData'
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+
+## 验证
+
+在仓库根目录执行以下检查。首次运行需要先按上面的步骤安装依赖。
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s backend\tests -v
+npm.cmd --prefix frontend run typecheck
+npm.cmd --prefix frontend run build
+```
+
+### 浏览器检查
+
+1. 建议在独立目录中验证持久化。在后端窗口设置 `$env:LANSHU_DATA_DIR = Join-Path (Get-Location) '.verify-data'`，然后启动后端。从前端载入模拟数据，检查预览标识和字段识别，保存并进入看板。
+2. 核对本期为 2026 年 11 月 23 日至 29 日，上期为 2026 年 11 月 16 日至 22 日。本期销售额为 `$5,399.16`、订购件数为 `323`、会话数为 `4,000`。上期对应值为 `$6,451.09`、`386` 和 `4,244`。单位会话销量比可分别用 `323 / 4000` 和 `386 / 4244` 核对。
+3. 查看变化条形图、本期构成饼图和下滑归纳。商品明细应有 8 个子 ASIN。打开桌面理线夹 `B0DEMO1006` 的商品详情核对本期零会话，检查 `B0DEMO1007` 和 `B0DEMO1008` 各自只出现在一期。
+4. 打开数据探索，切换销售额与订购件数、条形图与饼图。重启后端并刷新网页，检查保存的看板和图表设置是否恢复。
+5. 若要测试真实上传入口，可手动选择 `samples\amazon-us-current.csv` 和 `samples\amazon-us-previous.csv`。分别试用重叠日期、缺少必需列的副本和含重复子 ASIN 的副本，核对页面显示的校验错误。
+
+也可以在仓库根目录运行 Chromium 自动检查。它会在临时数据目录中启动服务、验证上传和保存、重启后端并检查图表配置。运行之前先关闭占用 8000 和 5173 端口的服务。
+
+```powershell
+$browserTools = Join-Path (Get-Location) '.verify-browser'
+npm.cmd install --prefix $browserTools --no-package-lock --no-audit --no-fund playwright@1.59.1
+$env:LANSHU_PLAYWRIGHT_MODULE = Join-Path $browserTools 'node_modules/playwright'
+$env:LANSHU_PYTHON = (Resolve-Path .\.venv\Scripts\python.exe).Path
+node (Join-Path $env:LANSHU_PLAYWRIGHT_MODULE 'cli.js') install chromium
+node checks/browser.mjs
+```

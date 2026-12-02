@@ -1,0 +1,182 @@
+import { useId, useState } from 'react'
+import type { DragEvent, FormEvent } from 'react'
+import { ApiError, api } from './api'
+import type { Dashboard, DatePeriod, PeriodKey, Preview } from './api'
+import { metrics, metricText, periodText } from './format'
+
+type Entry = DatePeriod & { file: File | null }
+const periodLabels = { previous: '对照期', current: '本期' }
+const periods: PeriodKey[] = ['previous', 'current']
+const initialEntries = {
+  previous: { start: '', end: '', file: null },
+  current: { start: '', end: '', file: null },
+}
+
+export function ErrorNotice({ error }: { error: Error }) {
+  return <section className="notice error" role="alert">
+    <strong>{error.message}</strong>
+    {error instanceof ApiError && error.issues.length > 0 && <ul>
+      {error.issues.map((issue, index) => {
+        const period = issue.period === 'current' || issue.period === 'previous' ? periodLabels[issue.period] : ''
+        return <li key={index}>{[period, issue.row ? '第 ' + issue.row + ' 行' : '', issue.field, issue.message]
+          .filter(Boolean).join(' · ')}</li>
+      })}
+    </ul>}
+  </section>
+}
+
+function FileEntry({ period, entry, onChange, disabled }: {
+  period: PeriodKey
+  entry: Entry
+  onChange: (entry: Entry) => void
+  disabled: boolean
+}) {
+  const fileId = useId()
+  const label = periodLabels[period]
+  const [dragging, setDragging] = useState(false)
+
+  function drop(event: DragEvent) {
+    event.preventDefault()
+    setDragging(false)
+    const file = event.dataTransfer.files.item(0)
+    if (file && !disabled) onChange({ ...entry, file })
+  }
+
+  return <fieldset className="file-panel" disabled={disabled}>
+    <legend>{label}</legend>
+    <div className="date-inputs">
+      <label>{label}开始日期<input type="date" required value={entry.start}
+        onChange={event => onChange({ ...entry, start: event.target.value })} /></label>
+      <label>{label}结束日期<input type="date" required value={entry.end}
+        onChange={event => onChange({ ...entry, end: event.target.value })} /></label>
+    </div>
+    <label className={'dropzone' + (dragging ? ' dragging' : '')} htmlFor={fileId}
+      onDragOver={event => { event.preventDefault(); setDragging(true) }}
+      onDragLeave={() => setDragging(false)} onDrop={drop}>
+      <input className="sr-only" type="file" id={fileId} accept=".csv,text/csv"
+        aria-label={label + ' CSV'} onChange={event => {
+          const file = event.target.files?.[0]
+          if (file) onChange({ ...entry, file })
+        }} />
+      <span className="file-symbol" aria-hidden="true">↑</span>
+      <strong>{entry.file?.name || '选择 CSV'}</strong>
+      <small>{entry.file ? '点击更换文件' : '或将文件拖到此处'}</small>
+    </label>
+  </fieldset>
+}
+
+function FieldConfirmation({ preview, period }: { preview: Preview; period: PeriodKey }) {
+  const source = preview.periods[period]
+  return <section className="file-panel confirmed">
+    <div className="panel-heading"><h3>{periodLabels[period]}</h3><span className="chip positive">字段已识别</span></div>
+    <p>{periodText(source)} · {source.row_count} 行</p>
+    <p className="file-name">{source.filename}</p>
+    <dl className="fields">
+      {preview.fields[period].filter(field => field.header || field.required).map(field => <div key={field.key}>
+        <dt>{field.label}</dt><dd>{field.header || '未识别'}</dd>
+      </div>)}
+    </dl>
+  </section>
+}
+
+export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) {
+  const [entries, setEntries] = useState<Record<PeriodKey, Entry>>(initialEntries)
+  const [preview, setPreview] = useState<Preview>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<Error>()
+
+  async function perform(work: () => Promise<void>) {
+    setBusy(true)
+    setError(undefined)
+    try {
+      await work()
+    } catch (problem) {
+      setError(problem instanceof Error ? problem : new Error('操作失败，请重试。'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function checkFiles(event: FormEvent) {
+    event.preventDefault()
+    const body = new FormData()
+    for (const period of periods) {
+      const entry = entries[period]
+      if (!entry.file) {
+        setError(new Error('请选择' + periodLabels[period] + ' CSV。'))
+        return
+      }
+      body.append('file_' + period, entry.file)
+      body.append(period + '_start', entry.start)
+      body.append(period + '_end', entry.end)
+    }
+    body.append('site', 'US')
+    body.append('currency', 'USD')
+    void perform(async () => setPreview(await api.preview(body)))
+  }
+
+  return <>
+    <header className="page-title">
+      <div><h1>{preview ? '确认报表' : '导入 CSV'}</h1>
+        <p>{preview ? '核对两期日期、来源文件和字段后保存看板。' : '上传同一站点、两个等长且不重叠周期的报表。'}</p>
+      </div>
+      {preview?.is_demo && <span className="chip demo">示例数据</span>}
+    </header>
+
+    <section className="card template-card">
+      <div><h2>分析模板</h2><strong>亚马逊商品周报</strong><p>按子 ASIN 汇总的销售与流量报表</p></div>
+      <span className="chip">美国站 · USD</span>
+    </section>
+
+    <form className="card" onSubmit={checkFiles} aria-busy={busy}>
+      <h2>两期报表</h2>
+      <p>{preview ? '已识别子 ASIN、订购件数、会话数和销售额。' : '分别上传对照期和本期的 CSV。两份报表应使用同一站点和币种。'}</p>
+      <div className="file-grid">
+        {periods.map(period => preview
+          ? <FieldConfirmation key={period} preview={preview} period={period} />
+          : <FileEntry key={period} period={period} entry={entries[period]} disabled={busy}
+            onChange={entry => setEntries(previous => ({ ...previous, [period]: entry }))} />)}
+      </div>
+      {error && <ErrorNotice error={error} />}
+      {preview && <details className="preview-data">
+        <summary>两期数据预览</summary>
+        <div className="table-wrap">
+          <table>
+            <thead><tr><th scope="col">指标</th><th scope="col" className="number">对照期</th>
+              <th scope="col" className="number">本期</th></tr></thead>
+            <tbody>{metrics.map(({ key, label }) => <tr key={key}>
+              <th scope="row">{label}</th>
+              <td className="number">{metricText(key, preview.analysis.totals.previous[key])}</td>
+              <td className="number">{metricText(key, preview.analysis.totals.current[key])}</td>
+            </tr>)}</tbody>
+          </table>
+        </div>
+      </details>}
+      {preview && preview.warnings.length > 0 && <section className="notice" aria-label="预览提示">
+        <strong>预览提示</strong><ul>{preview.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>
+      </section>}
+      <div className="form-actions">
+        {preview ? <>
+          <button type="button" className="button" disabled={busy}
+            onClick={() => { setPreview(undefined); setError(undefined) }}>返回导入</button>
+          <button type="button" className="button primary" disabled={busy}
+            onClick={() => void perform(async () => onSave(await api.save(preview)))}>保存并生成看板</button>
+        </> : <>
+          <button type="button" className="button" disabled={busy}
+            onClick={() => void perform(async () => setPreview(await api.demo()))}>使用示例数据</button>
+          <button type="submit" className="button primary" disabled={busy}>预览报表</button>
+        </>}
+        {busy && <span role="status" className="busy-caption">正在处理…</span>}
+      </div>
+    </form>
+
+    <section className="card">
+      <h2>导入检查</h2>
+      <dl className="checks">
+        <div><dt>日期范围</dt><dd>两期天数相同、日期不重叠，且本期晚于对照期。</dd></div>
+        <div><dt>商品层级</dt><dd>在 Amazon Business Reports 中选择按子商品查看，每期每个子 ASIN 只出现一次。</dd></div>
+        <div><dt>金额单位</dt><dd>使用亚马逊美国站的美元销售额，支持带美元符号和千位分隔符的金额。</dd></div>
+      </dl>
+    </section>
+  </>
+}

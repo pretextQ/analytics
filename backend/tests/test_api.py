@@ -1,0 +1,115 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from backend.main import create_app
+from backend.storage import DashboardStore
+
+HEADERS = "(Child) ASIN,Title,Sessions - Total,Units Ordered,Ordered Product Sales\n"
+CURRENT = HEADERS + 'B0TEST0001,"标题, 甲",0,2,"$1,234.50"\nB0TEST0003,新增,25,3,USD 20.10\n'
+PREVIOUS = HEADERS + "B0TEST0001,旧标题,10,1,33.10 USD\nB0TEST0002,退出,25,4,$20\n"
+DATES = {
+    "current_start": "2026-11-23", "current_end": "2026-11-29",
+    "previous_start": "2026-11-16", "previous_end": "2026-11-22",
+}
+
+
+class ReportApiTests(TestCase):
+    def setUp(self):
+        self.directory = TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.data_dir = Path(self.directory.name) / "persistent"
+        self.database = self.data_dir / "lanshu.duckdb"
+        self.client = TestClient(create_app(DashboardStore(self.database)))
+        self.addCleanup(self.client.close)
+
+    def preview(self, current=CURRENT, previous=PREVIOUS, **metadata):
+        return self.client.post(
+            "/api/preview", data={**DATES, **metadata},
+            files={
+                "file_current": ("本期.csv", current.encode("utf-8-sig"), "text/csv"),
+                "file_previous": ("上期.csv", previous.encode("utf-8"), "text/csv"),
+            },
+        )
+
+    def test_preview_does_not_persist_then_save_reopen_and_update(self):
+        response = self.preview()
+        self.assertEqual(response.status_code, 200, response.text)
+        preview = response.json()
+        self.assertEqual(preview["fields"]["current"][0]["header"], "(Child) ASIN")
+        self.assertFalse(preview["is_demo"])
+        self.assertEqual(preview["analysis"]["totals"]["current"]["sales_cents"], 125460)
+        self.assertAlmostEqual(preview["analysis"]["totals"]["current"]["conversion"], 5 / 25)
+        self.assertEqual(self.client.get("/api/dashboards").json(), {"dashboards": []})
+        self.assertFalse(self.data_dir.exists())
+
+        payload = {"preview_id": preview["preview_id"], "config": {"explore_chart": "pie"}}
+        saved_response = self.client.post("/api/dashboards", json=payload)
+        self.assertEqual(saved_response.status_code, 201, saved_response.text)
+        saved = saved_response.json()
+        self.assertEqual(saved["analysis"], preview["analysis"])
+        self.assertTrue(saved["created_at"].endswith("+00:00"))
+        self.assertEqual(saved["periods"]["current"]["filename"], "本期.csv")
+        self.assertEqual(saved["config"]["explore_chart"], "pie")
+        self.assertTrue(self.database.is_file())
+
+        endpoint = f"/api/dashboards/{saved['id']}"
+        with patch.dict("os.environ", {"LANSHU_DATA_DIR": str(self.data_dir)}):
+            with TestClient(create_app()) as restarted:
+                self.assertEqual(restarted.get("/api/dashboards").json()["dashboards"][0]["id"], saved["id"])
+                self.assertEqual(restarted.get(endpoint).json(), saved)
+                self.assertEqual(restarted.post("/api/dashboards", json=payload).json(), saved)
+                updated = restarted.patch(f"{endpoint}/config", json={"explore_metric": "units"})
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["config"]["explore_metric"], "units")
+        self.assertEqual(updated.json()["config"]["explore_chart"], "pie")
+        self.assertEqual(updated.json()["config"]["metric_definitions"], saved["config"]["metric_definitions"])
+        with TestClient(create_app(DashboardStore(self.database))) as restarted_again:
+            self.assertEqual(restarted_again.get(endpoint).json(), updated.json())
+
+    def test_duplicate_asins_bad_amount_and_missing_headers_report_periods(self):
+        current = HEADERS + "B0TEST0001,A,0,1,$1\nb0test0001,B,10,2,EUR 2.1\n"
+        previous = "(Child) ASIN,Title,Units Ordered,Ordered Product Sales\nB0TEST0002,B,1,2.10\n"
+        response = self.preview(current, previous)
+        self.assertEqual(response.status_code, 422, response.text)
+        errors = response.json()["detail"]["errors"]
+        self.assertTrue(any(error["period"] == "current" and error["row"] == 3 and "重复" in error["message"] for error in errors))
+        self.assertTrue(any(error["field"] == "订购商品销售额" and "USD" in error["message"] for error in errors))
+        self.assertTrue(any(error["period"] == "previous" and "缺少必需列" in error["message"] for error in errors))
+        self.assertFalse(self.database.exists())
+
+    def test_inconsistent_periods_and_marketplace(self):
+        for metadata in (
+            {"previous_end": "2026-11-24"},
+            {"previous_start": "2026-11-15"},
+            {"previous_start": "2026-02-30"},
+            {"site": "GB"},
+            {"currency": "GBP"},
+        ):
+            with self.subTest(metadata=metadata):
+                result = self.preview(**metadata)
+                self.assertEqual(result.status_code, 422, result.text)
+                self.assertTrue(result.json()["detail"]["errors"])
+
+    def test_currency_metadata_and_malformed_row(self):
+        current = HEADERS.rstrip("\n") + ",Currency\nB0TEST0001,A,0,1,$1,EUR\n"
+        previous = HEADERS + "B0TEST0002,B,1,2,$1,234.56\n"
+        result = self.preview(current, previous)
+        self.assertEqual(result.status_code, 422, result.text)
+        errors = result.json()["detail"]["errors"]
+        self.assertTrue(any(error.get("field") == "币种" for error in errors))
+        self.assertTrue(any("双引号" in error["message"] for error in errors))
+
+    def test_demo_is_explicit_and_has_expected_rows(self):
+        response = self.client.post("/api/preview/demo")
+        self.assertEqual(response.status_code, 200, response.text)
+        demo = response.json()
+        self.assertTrue(demo["is_demo"])
+        self.assertFalse(self.database.exists())
+        self.assertEqual(demo["periods"]["current"]["filename"], "amazon-us-current.csv")
+        self.assertEqual(demo["analysis"]["totals"]["current"]["sales_cents"], 539916)
+        self.assertEqual(demo["analysis"]["totals"]["previous"]["sales_cents"], 645109)
+        self.assertTrue(demo["warnings"])
