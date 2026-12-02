@@ -3,7 +3,6 @@ import type { ChartConfig, Dashboard, DashboardSummary } from './api'
 import { api } from './api'
 import { ErrorNotice, ImportFlow } from './ImportFlow'
 import { Explore, Overview, ProductDetail } from './ReportViews'
-import { periodText } from './format'
 
 type Page = 'dashboard' | 'import' | 'explore' | 'product'
 const nav = [
@@ -40,6 +39,7 @@ export function App() {
   const [listError, setListError] = useState<Error>()
   const [reportError, setReportError] = useState<Error>()
   const [configError, setConfigError] = useState<Error>()
+  const [renameError, setRenameError] = useState<Error>()
   const [savingConfig, setSavingConfig] = useState(false)
   const [retry, setRetry] = useState(0)
   const selectedId = route.id || saved?.[0]?.id
@@ -76,6 +76,18 @@ export function App() {
     setReport(value)
     setSaved(current => [value, ...(current ?? [])])
     window.location.hash = url('dashboard', value.id)
+  }
+
+  async function rename(name: string) {
+    if (!selected) return
+    setRenameError(undefined)
+    try {
+      const updated = await api.rename(selected.id, name)
+      setReport(current => current?.id === updated.id ? updated : current)
+      setSaved(current => current?.map(item => item.id === updated.id ? { ...item, name: updated.name } : item))
+    } catch (error) {
+      setRenameError(asError(error))
+    }
   }
 
   async function configure(config: ChartConfig) {
@@ -140,10 +152,12 @@ export function App() {
           : page === 'product' ? (product ? <ProductDetail report={selected} product={product} backLink={dashboardLink} />
             : <section className="card"><h1>找不到该商品</h1>{dashboardLink}</section>)
           : <Overview report={selected} onProduct={onProduct} importLink={importLink}
+            onRename={name => void rename(name)}
+            notice={renameError && <ErrorNotice error={renameError} />}
             savedSelector={saved && saved.length > 1 && <select aria-label="切换已保存的看板"
               value={selected.id} onChange={event => { window.location.hash = url('dashboard', event.target.value) }}>
               {saved.map(item => <option value={item.id} key={item.id}>
-                {item.is_demo ? '示例数据 · ' : ''}{periodText(item.periods.current)}
+                {item.is_demo ? '示例数据 · ' : ''}{item.name}
               </option>)}
             </select>} />
         ) : selectedId || saved === undefined ? <section className="card" role="status">正在读取看板…</section>

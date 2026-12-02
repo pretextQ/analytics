@@ -145,7 +145,7 @@ class DashboardStore:
                     saved = self._load(connection, dashboard_id)
         return self._view(saved)
 
-    def update_config(self, dashboard_id: str, updates: dict) -> dict | None:
+    def update(self, dashboard_id: str, *, name: str | None = None, updates: dict | None = None) -> dict | None:
         with self._lock:
             if not self.path.exists():
                 return None
@@ -155,10 +155,15 @@ class DashboardStore:
                 ).fetchone()
                 if result is None:
                     return None
-                config = {**json.loads(result[0]), **updates}
-                connection.execute(
-                    "UPDATE dashboards SET config = ? WHERE id = ?", [json.dumps(config), dashboard_id]
-                )
+                if updates:
+                    config = {**json.loads(result[0]), **updates}
+                    connection.execute(
+                        "UPDATE dashboards SET config = ? WHERE id = ?", [json.dumps(config), dashboard_id]
+                    )
+                if name is not None:
+                    connection.execute(
+                        "UPDATE dashboards SET name = ? WHERE id = ?", [name, dashboard_id]
+                    )
                 saved = self._load(connection, dashboard_id)
         return self._view(saved)
 

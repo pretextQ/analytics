@@ -19,7 +19,6 @@ DEFAULT_CONFIG = {
     "metric_definitions": METRIC_DEFINITIONS,
 }
 MISSING_ROW = ProductRow("", "", "", 0, 0, 0)
-ADDITIVE_METRICS = ("sales_cents", "units", "sessions")
 DECLINE_THRESHOLD = Fraction(-1, 10)
 
 

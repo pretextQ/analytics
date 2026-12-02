@@ -81,12 +81,15 @@ export const api = {
   dashboard: (id: string) => request<Dashboard>('/dashboards/' + encodeURIComponent(id)),
   preview: (body: FormData) => request<Preview>('/preview', { method: 'POST', body }),
   demo: () => request<Preview>('/preview/demo', { method: 'POST' }),
-  save: (preview: Preview) => request<Dashboard>('/dashboards', json('POST', {
+  save: (preview: Preview, name: string) => request<Dashboard>('/dashboards', json('POST', {
     preview_id: preview.preview_id,
-    name: preview.name,
+    name: name.trim() || preview.name,
     config: { explore_metric: preview.config.explore_metric, explore_chart: preview.config.explore_chart },
   })),
   configure: (id: string, config: ChartConfig) => request<Dashboard>(
     '/dashboards/' + encodeURIComponent(id) + '/config', json('PATCH', config),
+  ),
+  rename: (id: string, name: string) => request<Dashboard>(
+    '/dashboards/' + encodeURIComponent(id), json('PATCH', { name }),
   ),
 }

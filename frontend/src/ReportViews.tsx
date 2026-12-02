@@ -1,3 +1,4 @@
+import { useId } from 'react'
 import type { ReactNode } from 'react'
 import type { ChartConfig, Comparison, Dashboard, DashboardConfig, Product } from './api'
 import { ChangeChart, CompareChart, CompositionChart } from './Charts'
@@ -112,15 +113,30 @@ function Findings({ declines, onProduct }: { declines: Product[]; onProduct: Rep
   </div>
 }
 
-export function Overview({ report, onProduct, importLink, savedSelector }: ReportProps & {
+export function Overview({ report, onProduct, importLink, savedSelector, onRename, notice }: ReportProps & {
   importLink: ReactNode
   savedSelector: ReactNode
+  onRename: (name: string) => void
+  notice?: ReactNode
 }) {
+  const nameId = useId()
   return <>
     <header className="page-title">
-      <div><h1>亚马逊商品周报</h1><p>对比两期销售、流量和转化表现。</p></div>
+      <div><h1>{report.name}</h1><p>对比两期销售、流量和转化表现。</p></div>
       <div className="title-actions">{savedSelector}{importLink}</div>
     </header>
+    <section className="card name-card">
+      <label htmlFor={nameId}>看板名称</label>
+      <input id={nameId} type="text" maxLength={80} defaultValue={report.name} key={report.name}
+        onBlur={event => {
+          const value = event.target.value.trim()
+          if (value && value !== report.name) onRename(value)
+          else event.target.value = report.name
+        }}
+        onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }} />
+      <small>修改后点击其他位置或按回车保存。</small>
+    </section>
+    {notice}
     <ReportPills report={report} />
     <MetricCards comparison={report.analysis.totals} config={report.config} />
     <div className="overview-grid">

@@ -70,6 +70,31 @@ class ReportApiTests(TestCase):
         with TestClient(create_app(DashboardStore(self.database))) as restarted_again:
             self.assertEqual(restarted_again.get(endpoint).json(), updated.json())
 
+    def test_saved_dashboard_accepts_custom_and_updated_names(self):
+        preview = self.preview().json()
+        saved = self.client.post("/api/dashboards", json={
+            "preview_id": preview["preview_id"], "name": "  自定名称  ",
+        })
+        self.assertEqual(saved.status_code, 201, saved.text)
+        dashboard = saved.json()
+        self.assertEqual(dashboard["name"], "自定名称")
+        self.assertEqual(dashboard["periods"], preview["periods"])
+        endpoint = f"/api/dashboards/{dashboard['id']}"
+
+        renamed = self.client.patch(endpoint, json={"name": "  二期名称  "})
+        self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.assertEqual(renamed.json()["name"], "二期名称")
+        self.assertEqual(renamed.json()["config"], dashboard["config"])
+
+        configured = self.client.patch(f"{endpoint}/config", json={"explore_metric": "units"})
+        self.assertEqual(configured.json()["name"], "二期名称")
+        self.assertEqual(configured.json()["config"]["explore_metric"], "units")
+
+        for payload in ({"name": ""}, {"name": "x" * 81}):
+            with self.subTest(payload=payload):
+                self.assertEqual(self.client.patch(endpoint, json=payload).status_code, 422)
+        self.assertEqual(self.client.patch("/api/dashboards/missing", json={"name": "名称"}).status_code, 404)
+
     def test_duplicate_asins_bad_amount_and_missing_headers_report_periods(self):
         current = HEADERS + "B0TEST0001,A,0,1,$1\nb0test0001,B,10,2,EUR 2.1\n"
         previous = "(Child) ASIN,Title,Units Ordered,Ordered Product Sales\nB0TEST0002,B,1,2.10\n"

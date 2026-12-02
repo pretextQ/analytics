@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { BarChart, PieChart } from 'echarts/charts'
 import { AriaComponent, GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
 import { init, use } from 'echarts/core'
@@ -69,23 +69,26 @@ function Chart({ option, label, onProduct }: ChartProps) {
 }
 
 export function ChangeChart({ products, onProduct }: { products: Product[]; onProduct: ChartProps['onProduct'] }) {
-  const rows = [...products].sort((a, b) =>
-    Math.abs(b.changes.sales_cents.absolute ?? 0) - Math.abs(a.changes.sales_cents.absolute ?? 0),
-  ).slice(0, 8)
-  return <Chart label="各子 ASIN 的两期销售额变化条形图" onProduct={onProduct} option={{
-    tooltip: { ...tooltip, trigger: 'item', valueFormatter: (value) => signedText('sales_cents', Number(value)) },
-    grid,
-    xAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: salesAxisLabel } },
-    yAxis: categoryAxis(rows),
-    series: [{
-      type: 'bar', barMaxWidth: 20,
-      data: rows.map(product => {
-        const delta = product.changes.sales_cents.absolute ?? 0
-        return { value: delta, name: productName(product), asin: product.asin,
-          itemStyle: { color: delta < 0 ? red : green, borderRadius: 3 } }
-      }),
-    }],
-  }} />
+  const option = useMemo<EChartsOption>(() => {
+    const rows = [...products].sort((a, b) =>
+      Math.abs(b.changes.sales_cents.absolute ?? 0) - Math.abs(a.changes.sales_cents.absolute ?? 0),
+    ).slice(0, 8)
+    return {
+      tooltip: { ...tooltip, trigger: 'item', valueFormatter: (value) => signedText('sales_cents', Number(value)) },
+      grid,
+      xAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: salesAxisLabel } },
+      yAxis: categoryAxis(rows),
+      series: [{
+        type: 'bar', barMaxWidth: 20,
+        data: rows.map(product => {
+          const delta = product.changes.sales_cents.absolute ?? 0
+          return { value: delta, name: productName(product), asin: product.asin,
+            itemStyle: { color: delta < 0 ? red : green, borderRadius: 3 } }
+        }),
+      }],
+    }
+  }, [products])
+  return <Chart label="各子 ASIN 的两期销售额变化条形图" onProduct={onProduct} option={option} />
 }
 
 export function CompositionChart({ products, metric, onProduct }: {
@@ -93,17 +96,16 @@ export function CompositionChart({ products, metric, onProduct }: {
   metric: ChartMetric
   onProduct: ChartProps['onProduct']
 }) {
-  const key = metric === 'sales' ? 'sales_cents' : 'units'
-  const sorted = [...products].filter(p => p.current[key] > 0).sort((a, b) => b.current[key] - a.current[key])
-  const top = sorted.slice(0, 5).map(p => ({ name: p.asin, value: p.current[key], asin: p.asin }))
-  const remaining = sorted.slice(5).reduce((sum, p) => sum + p.current[key], 0)
-  const names = new Map(sorted.map(p => [p.asin, productName(p)]))
-  const label = (name: string) => names.get(name) ?? name
-  const values = remaining > 0 ? [...top, { name: '其他商品', value: remaining }] : top
-  const total = sorted.reduce((sum, p) => sum + p.current[key], 0)
-  if (!values.length) return <div className="chart-empty">本期暂无可展示的构成数据</div>
-  return <div className="composition">
-    <Chart label="本期商品指标构成环形图" onProduct={onProduct} option={{
+  const { option, total, empty } = useMemo(() => {
+    const key = metric === 'sales' ? 'sales_cents' : 'units'
+    const sorted = [...products].filter(p => p.current[key] > 0).sort((a, b) => b.current[key] - a.current[key])
+    const top = sorted.slice(0, 5).map(p => ({ name: p.asin, value: p.current[key], asin: p.asin }))
+    const remaining = sorted.slice(5).reduce((sum, p) => sum + p.current[key], 0)
+    const names = new Map(sorted.map(p => [p.asin, productName(p)]))
+    const label = (name: string) => names.get(name) ?? name
+    const values = remaining > 0 ? [...top, { name: '其他商品', value: remaining }] : top
+    const sum = sorted.reduce((acc, p) => acc + p.current[key], 0)
+    const chartOption: EChartsOption = {
       baseOption: {
         color: palette,
         legend: { type: 'scroll', orient: 'vertical', right: 1, top: 'middle', width: '40%', icon: 'circle',
@@ -124,8 +126,13 @@ export function CompositionChart({ products, metric, onProduct }: {
           series: [{ center: ['50%', '44%'] }],
         },
       }],
-    }} />
-    <div className="composition-total"><small>本期合计</small><strong>{metricText(key, total)}</strong></div>
+    }
+    return { option: chartOption, total: sum, empty: values.length === 0 }
+  }, [products, metric])
+  if (empty) return <div className="chart-empty">本期暂无可展示的构成数据</div>
+  return <div className="composition">
+    <Chart label="本期商品指标构成环形图" onProduct={onProduct} option={option} />
+    <div className="composition-total"><small>本期合计</small><strong>{metricText(metric === 'sales' ? 'sales_cents' : 'units', total)}</strong></div>
   </div>
 }
 
@@ -135,20 +142,23 @@ export function CompareChart({ products, metric, onProduct }: {
   onProduct: ChartProps['onProduct']
 }) {
   const key = metric === 'sales' ? 'sales_cents' : 'units'
-  const rows = [...products].sort((a, b) => b.current[key] - a.current[key]).slice(0, 8)
-  const makeData = (period: 'current' | 'previous') =>
-    rows.map(p => ({ name: productName(p), value: p[period][key], asin: p.asin }))
-  return <Chart label="按子 ASIN 对比两期指标的条形图" onProduct={onProduct} option={{
-    color: [lightGreen, green],
-    grid: { ...grid, bottom: 28 },
-    legend: { bottom: 1 },
-    tooltip: { ...tooltip, trigger: 'axis', triggerOn: 'mousemove',
-      valueFormatter: (value) => metricText(key, Number(value)) },
-    xAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: metric === 'sales' ? salesAxisLabel : '{value}' } },
-    yAxis: categoryAxis(rows),
-    series: [
-      { name: '对照期', type: 'bar', barMaxWidth: 15, data: makeData('previous') },
-      { name: '本期', type: 'bar', barMaxWidth: 15, data: makeData('current') },
-    ],
-  }} />
+  const option = useMemo<EChartsOption>(() => {
+    const rows = [...products].sort((a, b) => b.current[key] - a.current[key]).slice(0, 8)
+    const makeData = (period: 'current' | 'previous') =>
+      rows.map(p => ({ name: productName(p), value: p[period][key], asin: p.asin }))
+    return {
+      color: [lightGreen, green],
+      grid: { ...grid, bottom: 28 },
+      legend: { bottom: 1 },
+      tooltip: { ...tooltip, trigger: 'axis', triggerOn: 'mousemove',
+        valueFormatter: (value) => metricText(key, Number(value)) },
+      xAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: metric === 'sales' ? salesAxisLabel : '{value}' } },
+      yAxis: categoryAxis(rows),
+      series: [
+        { name: '对照期', type: 'bar', barMaxWidth: 15, data: makeData('previous') },
+        { name: '本期', type: 'bar', barMaxWidth: 15, data: makeData('current') },
+      ],
+    }
+  }, [products, metric, key])
+  return <Chart label="按子 ASIN 对比两期指标的条形图" onProduct={onProduct} option={option} />
 }

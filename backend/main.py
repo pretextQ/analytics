@@ -59,6 +59,11 @@ class ChartConfig(BaseModel):
     explore_chart: Literal["bar", "pie"] | None = None
 
 
+class DashboardUpdate(ChartConfig):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+
+
 class SavePayload(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     preview_id: str = Field(pattern=r"^[0-9a-f]{32}$")
@@ -182,7 +187,16 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
 
     @app.patch("/api/dashboards/{dashboard_id}/config")
     def update_config(dashboard_id: str, config: ChartConfig) -> dict:
-        dashboard = storage.update_config(dashboard_id, config.model_dump(exclude_none=True))
+        dashboard = storage.update(dashboard_id, updates=config.model_dump(exclude_none=True))
+        if dashboard is None:
+            raise _error(404, "找不到所选看板。")
+        return dashboard
+
+    @app.patch("/api/dashboards/{dashboard_id}")
+    def update_dashboard(dashboard_id: str, payload: DashboardUpdate) -> dict:
+        values = payload.model_dump(exclude_none=True, mode="python")
+        name = values.pop("name", None)
+        dashboard = storage.update(dashboard_id, name=name, updates=values)
         if dashboard is None:
             raise _error(404, "找不到所选看板。")
         return dashboard

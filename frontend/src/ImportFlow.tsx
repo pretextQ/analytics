@@ -82,8 +82,21 @@ function FieldConfirmation({ preview, period }: { preview: Preview; period: Peri
 export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) {
   const [entries, setEntries] = useState<Record<PeriodKey, Entry>>(initialEntries)
   const [preview, setPreview] = useState<Preview>()
+  const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<Error>()
+  const nameId = useId()
+
+  function show(value: Preview) {
+    setPreview(value)
+    setName(value.name + ' · ' + periodText(value.periods.current))
+  }
+
+  function reset() {
+    setPreview(undefined)
+    setName('')
+    setError(undefined)
+  }
 
   async function perform(work: () => Promise<void>) {
     setBusy(true)
@@ -112,7 +125,7 @@ export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) 
     }
     body.append('site', 'US')
     body.append('currency', 'USD')
-    void perform(async () => setPreview(await api.preview(body)))
+    void perform(async () => show(await api.preview(body)))
   }
 
   return <>
@@ -155,15 +168,20 @@ export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) 
       {preview && preview.warnings.length > 0 && <section className="notice" aria-label="预览提示">
         <strong>预览提示</strong><ul>{preview.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>
       </section>}
+      {preview && <div className="name-field">
+        <label htmlFor={nameId}>看板名称</label>
+        <input id={nameId} type="text" maxLength={80} value={name} disabled={busy}
+          placeholder={preview.name} onChange={event => setName(event.target.value)} />
+        <small>最多 80 个字符，留空则使用默认名称。</small>
+      </div>}
       <div className="form-actions">
         {preview ? <>
-          <button type="button" className="button" disabled={busy}
-            onClick={() => { setPreview(undefined); setError(undefined) }}>返回导入</button>
+          <button type="button" className="button" disabled={busy} onClick={reset}>返回导入</button>
           <button type="button" className="button primary" disabled={busy}
-            onClick={() => void perform(async () => onSave(await api.save(preview)))}>保存并生成看板</button>
+            onClick={() => void perform(async () => onSave(await api.save(preview, name)))}>保存并生成看板</button>
         </> : <>
           <button type="button" className="button" disabled={busy}
-            onClick={() => void perform(async () => setPreview(await api.demo()))}>使用示例数据</button>
+            onClick={() => void perform(async () => show(await api.demo()))}>使用示例数据</button>
           <button type="submit" className="button primary" disabled={busy}>预览报表</button>
         </>}
         {busy && <span role="status" className="busy-caption">正在处理…</span>}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,8 +11,11 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const require = createRequire(new URL('../frontend/package.json', import.meta.url));
 const { chromium } = require(process.env.LANSHU_PLAYWRIGHT_MODULE ?? 'playwright');
-const base = 'http://127.0.0.1:5173';
-const api = 'http://127.0.0.1:8000/api';
+const webPort = Number(process.env.LANSHU_WEB_PORT ?? 5173);
+const apiPort = Number(process.env.LANSHU_API_PORT ?? 8000);
+const host = '127.0.0.1';
+const base = `http://${host}:${webPort}`;
+const api = `http://${host}:${apiPort}/api`;
 const data = await mkdtemp(join(tmpdir(), 'lanshu-browser-'));
 const env = { ...process.env, LANSHU_DATA_DIR: data };
 const python = process.env.LANSHU_PYTHON ?? 'python';
@@ -46,8 +49,32 @@ async function ready(url, child) {
 }
 
 async function startApi() {
-  server = start(python, ['-m', 'uvicorn', 'backend.main:app', '--host', '127.0.0.1', '--port', '8000']);
+  server = start(python, ['-m', 'uvicorn', 'backend.main:app', '--host', host, '--port', String(apiPort)]);
   await ready(`${api}/health`, server);
+}
+
+const exists = (path) => stat(path).then(() => true, () => false);
+
+async function launchOptions() {
+  if (process.env.LANSHU_CHROME) return { executablePath: process.env.LANSHU_CHROME };
+  let expected;
+  try {
+    expected = chromium.executablePath();
+  } catch {
+    expected = undefined;
+  }
+  if (expected && await exists(expected)) return { executablePath: expected };
+  const browsers = process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'ms-playwright');
+  if (!browsers) return {};
+  const candidates = (await readdir(browsers).catch(() => []))
+    .filter((entry) => entry.startsWith('chromium-'))
+    .sort()
+    .reverse();
+  for (const entry of candidates) {
+    const candidate = join(browsers, entry, 'chrome-win64', 'chrome.exe');
+    if (await exists(candidate)) return { executablePath: candidate };
+  }
+  return {};
 }
 
 async function saved() {
@@ -58,9 +85,9 @@ async function saved() {
 
 try {
   await startApi();
-  vite = start(process.execPath, ['node_modules/vite/bin/vite.js', '--strictPort'], join(root, 'frontend'));
+  vite = start(process.execPath, ['node_modules/vite/bin/vite.js', '--strictPort', '--port', String(webPort)], join(root, 'frontend'));
   await ready(base, vite);
-  browser = await chromium.launch({ executablePath: process.env.LANSHU_CHROME });
+  browser = await chromium.launch(await launchOptions());
   const page = await browser.newPage({ viewport: { width: 1440, height: 1050 } });
   page.setDefaultTimeout(12_000);
   const crashes = [];
@@ -88,15 +115,29 @@ try {
   await page.getByText(/amazon-us-current\.csv/).first().waitFor();
   assert.equal((await saved()).length, 0, 'Preview wrote a dashboard');
   assert.deepEqual(await readdir(data), [], 'Preview wrote local data');
+  const nameField = page.getByLabel('看板名称');
+  assert.ok((await nameField.inputValue()).includes('2026-11-23'), 'default dashboard name should carry the current period');
+  await nameField.fill('示例周报验收');
   await page.getByRole('button', { name: /保存.*(?:看板|报表)|生成看板/ }).click();
-  await page.getByRole('heading', { name: '亚马逊商品周报' }).waitFor();
+  await page.getByRole('heading', { name: '示例周报验收', exact: true }).waitFor();
   await page.getByText(/示例数据|模拟数据/).first().waitFor();
   await page.getByText('$5,399.16', { exact: true }).first().waitFor();
   const boards = await saved();
   assert.equal(boards.length, 1);
+  assert.equal(boards[0].name, '示例周报验收', 'custom dashboard name was not persisted');
   await page.getByRole('table').getByRole('button', { name: '桌面理线夹', exact: true }).click();
   await page.getByRole('heading', { name: /两期指标对比/ }).waitFor();
   await page.getByText(/至少一期商品会话数为 0/).waitFor();
+  await page.getByRole('navigation').getByRole('link', { name: '分析看板', exact: true }).click();
+  await page.getByRole('heading', { name: '示例周报验收', exact: true }).waitFor();
+  const renameField = page.getByLabel('看板名称').last();
+  await renameField.fill('重命名核对');
+  await renameField.press('Enter');
+  await page.getByRole('heading', { name: '重命名核对', exact: true }).waitFor();
+  await renameField.fill('   ');
+  await renameField.press('Enter');
+  assert.equal(await renameField.inputValue(), '重命名核对', 'blank rename should revert');
+  assert.equal((await saved())[0].name, '重命名核对', 'rename was not persisted');
   await page.getByRole('link', { name: '数据探索' }).click();
   await page.getByRole('button', { name: '订购件数' }).click();
   await Promise.all([
