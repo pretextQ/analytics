@@ -40,18 +40,27 @@ export function App() {
   const [reportError, setReportError] = useState<Error>()
   const [configError, setConfigError] = useState<Error>()
   const [renameError, setRenameError] = useState<Error>()
-  const [links, setLinks] = useState<LinkSummary[]>()
-  const [joined, setJoined] = useState<Joined>()
+  const [loadedLinks, setLoadedLinks] = useState<{ dashboardId: string; items: LinkSummary[] }>()
+  const [linksRevision, setLinksRevision] = useState(0)
+  const [linkedResult, setLinkedResult] = useState<{ leftId: string; rightId: string; result: Joined | Error }>()
+  const [linkedRetry, setLinkedRetry] = useState(0)
   const [linkError, setLinkError] = useState<Error>()
   const [savingConfig, setSavingConfig] = useState(false)
   const [retry, setRetry] = useState(0)
   const selectedId = route.id || saved?.[0]?.id
   const selected = report?.id === selectedId ? report : undefined
+  const links = loadedLinks?.dashboardId === selectedId ? loadedLinks?.items : undefined
+  const onImportPage = route.page === 'import'
+  const linkedWith = route.page === 'linked' ? route.entity : undefined
+  const currentLink = links?.find(item => item.dashboard_id === linkedWith)
+  const pairResult = linkedResult?.leftId === selectedId && linkedResult?.rightId === linkedWith
+    ? linkedResult?.result : undefined
 
   useEffect(() => {
     function changeRoute() {
       setRoute(readRoute())
       setConfigError(undefined)
+      setLinkError(undefined)
       window.scrollTo(0, 0)
     }
     window.addEventListener('hashchange', changeRoute)
@@ -76,19 +85,25 @@ export function App() {
   }, [selectedId, report?.id, route.page, retry])
 
   useEffect(() => {
-    setLinks(undefined)
-    if (!selectedId || route.page === 'import') return
-    void refreshLinks(selectedId)
-  }, [selectedId, route.page])
+    if (!selectedId || onImportPage) return
+    let active = true
+    api.links(selectedId).then(value => {
+      if (active) setLoadedLinks({ dashboardId: selectedId, items: value.links })
+    }).catch(() => {
+      if (active) setLoadedLinks({ dashboardId: selectedId, items: [] })
+    })
+    return () => { active = false }
+  }, [selectedId, onImportPage, linkedWith, linksRevision])
 
   useEffect(() => {
-    if (route.page !== 'linked' || !selectedId || !route.entity) { setJoined(undefined); return }
+    if (!selectedId || !linkedWith) { setLinkedResult(undefined); return }
     let active = true
-    api.joined(selectedId, route.entity)
-      .then(value => { if (active) setJoined(value) })
-      .catch(error => { if (active) setLinkError(asError(error)) })
+    const record = (result: Joined | Error) => {
+      if (active) setLinkedResult({ leftId: selectedId, rightId: linkedWith, result })
+    }
+    api.joined(selectedId, linkedWith).then(record).catch(error => record(asError(error)))
     return () => { active = false }
-  }, [route.page, selectedId, route.entity])
+  }, [selectedId, linkedWith, linkedRetry])
 
   function onSave(value: Dashboard) {
     setReport(value)
@@ -96,34 +111,37 @@ export function App() {
     window.location.hash = url('dashboard', value.id)
   }
 
-  async function refreshLinks(id: string) {
-    try {
-      setLinks((await api.links(id)).links)
-    } catch {
-      setLinks([])
-    }
+  function openJoined(otherId: string) {
+    if (selectedId) window.location.hash = url('linked', selectedId, otherId)
   }
 
-  async function openJoined(otherId: string) {
-    if (!selected) return
+  async function link(otherId: string) {
+    if (!selectedId) return
+    const origin = window.location.hash
     setLinkError(undefined)
     try {
-      setJoined(await api.joined(selected.id, otherId))
-      window.location.hash = url('linked', selected.id, otherId)
+      await api.link(selectedId, otherId)
+      setLinksRevision(value => value + 1)
+      if (window.location.hash === origin) openJoined(otherId)
     } catch (error) {
-      setLinkError(asError(error))
+      if (window.location.hash === origin) setLinkError(asError(error))
     }
   }
 
   async function unlink(linkId: string) {
+    const origin = window.location.hash
     setLinkError(undefined)
     try {
       await api.unlink(linkId)
-      setJoined(undefined)
-      if (selectedId) await refreshLinks(selectedId)
-      if (selectedId) window.location.hash = url('dashboard', selectedId)
+      setLoadedLinks(current => current && {
+        ...current, items: current.items.filter(item => item.id !== linkId),
+      })
+      setLinksRevision(value => value + 1)
+      if (route.page === 'linked' && window.location.hash === origin) {
+        window.location.hash = url('dashboard', selectedId)
+      }
     } catch (error) {
-      setLinkError(asError(error))
+      if (window.location.hash === origin) setLinkError(asError(error))
     }
   }
 
@@ -195,9 +213,22 @@ export function App() {
             <a className="button" href={url('dashboard')}>打开最近看板</a>
           </div>
         </> : selected ? (
-          page === 'linked' ? (joined ? <Linked joined={joined} onBack={dashboardLink}
-            onUnlink={() => { const match = links?.find(item => item.dashboard_id === joined.right.id || item.dashboard_id === joined.left.id); if (match) void unlink(match.id) }} />
-            : <section className="card" role="status">正在关联看板…</section>)
+          page === 'linked' ? <>
+            {linkError && <ErrorNotice error={linkError} />}
+            {pairResult instanceof Error || !linkedWith ? <>
+              <ErrorNotice error={pairResult instanceof Error ? pairResult : new Error('请选择要关联的看板。')} />
+              <div className="title-actions">
+                {linkedWith && <button className="button" onClick={() => {
+                  setLinkedResult(undefined)
+                  setLinkedRetry(value => value + 1)
+                }}>重试</button>}
+                {dashboardLink}
+              </div>
+            </> : pairResult
+              ? <Linked key={selected.id + '/' + linkedWith} joined={pairResult} onBack={dashboardLink}
+                onUnlink={currentLink ? () => void unlink(currentLink.id) : undefined} />
+              : <section className="card" role="status">正在关联看板…</section>}
+          </>
           : page === 'explore' ? <Explore report={selected} onProduct={onProduct}
             onConfig={config => void configure(config)} busy={savingConfig}
             notice={configError && <ErrorNotice error={configError} />} />
@@ -206,27 +237,25 @@ export function App() {
           : <Overview report={selected} onProduct={onProduct} importLink={importLink}
             onRename={name => void rename(name)}
             notice={renameError && <ErrorNotice error={renameError} />}
-            linksPanel={selected.analysis.timeseries?.available && <>
+            linksPanel={(selected.linkable || !!links?.length) && <>
               {linkError && <ErrorNotice error={linkError} />}
               <section className="card">
-                <h2>关联其他看板</h2>
-                <p>按{selected.entity.label}与日期把两份每日明细关联，查看不同指标之间的联动趋势。</p>
+                <h2>{selected.linkable ? '关联其他看板' : '已关联看板'}</h2>
+                {selected.linkable && <p>按{selected.entity.label}与日期把两份每日明细关联，查看不同指标之间的联动趋势。</p>}
                 {links && links.length > 0 ? <ul className="loss-list">
                   {links.map(item => <li key={item.id}>
-                    <button className="text-link" onClick={() => void openJoined(item.dashboard_id)}>{item.name}</button>
+                    {selected.linkable && saved?.find(board => board.id === item.dashboard_id)?.linkable
+                      ? <button className="text-link" onClick={() => openJoined(item.dashboard_id)}>{item.name}</button>
+                      : <span>{item.name}</span>}
+                    <button className="text-link" aria-label={'解除与「' + item.name + '」的关联'}
+                      onClick={() => void unlink(item.id)}>解除关联</button>
                   </li>)}
                 </ul> : <p className="table-note">还没有关联的看板。</p>}
                 <div className="title-actions">
-                  {(saved ?? []).filter(item => item.id !== selected.id
+                  {(saved ?? []).filter(item => selected.linkable && item.linkable && item.id !== selected.id
                     && !links?.some(link => link.dashboard_id === item.id))
                     .map(item => <button key={item.id} className="button"
-                      onClick={() => void (async () => {
-                        try {
-                          await api.link(selected.id, item.id)
-                          await refreshLinks(selected.id)
-                          await openJoined(item.id)
-                        } catch (error) { setLinkError(asError(error)) }
-                      })()}>关联「{item.name}」</button>)}
+                      onClick={() => void link(item.id)}>关联「{item.name}」</button>)}
                 </div>
               </section>
             </>}

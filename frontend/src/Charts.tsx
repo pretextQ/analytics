@@ -38,6 +38,10 @@ function axisLabel(kind: MetricKind | undefined) {
   return '{value}'
 }
 
+function metricValueFormatter(spec: MetricSpec | undefined) {
+  return (value: unknown) => metricText(spec, typeof value === 'number' && Number.isFinite(value) ? value : null)
+}
+
 type ChartProps = { option: EChartsOption; label: string; onProduct: (entity: string) => void }
 
 function Chart({ option, label, onProduct }: ChartProps) {
@@ -198,12 +202,14 @@ export function DualAxisChart({ days, left, right, leftSpec, rightSpec, label }:
         axisLabel: { color: '#5f7067', formatter: axisLabel(leftSpec?.kind) },
         splitLine: { lineStyle: { color: '#e4ebe5' } } },
       { type: 'value', name: rightSpec?.label, nameTextStyle: { color: '#8a7a5c', fontSize: 11 },
-        axisLabel: { color: '#8a7a5c' }, splitLine: { show: false } },
+        axisLabel: { color: '#8a7a5c', formatter: axisLabel(rightSpec?.kind) }, splitLine: { show: false } },
     ],
     series: [
       { name: leftSpec?.label ?? '左', type: 'line', yAxisIndex: 0, smooth: false,
+        tooltip: { valueFormatter: metricValueFormatter(leftSpec) },
         symbolSize: 5, lineStyle: { width: 2, color: green }, itemStyle: { color: green }, data: left },
       { name: rightSpec?.label ?? '右', type: 'line', yAxisIndex: 1, smooth: false,
+        tooltip: { valueFormatter: metricValueFormatter(rightSpec) },
         symbolSize: 5, lineStyle: { width: 2, color: '#c4a075', type: 'dashed' },
         itemStyle: { color: '#c4a075' }, data: right },
     ],
@@ -211,37 +217,62 @@ export function DualAxisChart({ days, left, right, leftSpec, rightSpec, label }:
   return <Chart label={label} option={option} onProduct={() => {}} />
 }
 
-export function TrendChart({ days, values, spec, previous }: {
+type TrendPeriod = {
+  start: string
   days: string[]
   values: (number | null)[]
+}
+
+const dayMs = 86_400_000
+
+function trendValues(days: string[], values: (number | null)[], shift = 0) {
+  // ISO calendar dates parse at UTC midnight, so local clock shifts cannot move a point to another day.
+  return new Map(days.map((day, index) => [Date.parse(day) + shift, values[index]]))
+}
+
+export function TrendChart({ current, previous, spec }: {
+  current: TrendPeriod
+  previous?: TrendPeriod
   spec?: MetricSpec
-  previous?: { days: string[]; values: (number | null)[] }
 }) {
+  const { start, days: currentDays, values: currentData } = current
+  const { start: previousStart, days: previousDays, values: previousData } = previous ?? {}
   const option = useMemo<EChartsOption>(() => {
+    const currentValues = trendValues(currentDays, currentData)
+    const previousValues = previousStart && previousDays && previousData
+      ? trendValues(previousDays, previousData, Date.parse(start) - Date.parse(previousStart))
+      : new Map<number, number | null>()
+    const observed = [...new Set([...currentValues.keys(), ...previousValues.keys()])].sort((a, b) => a - b)
+    const days = observed.flatMap((day, index) => {
+      // A single null point breaks both lines when neither period has data for a run of days.
+      const firstMissing = (observed[index - 1] ?? day) + dayMs
+      return firstMissing < day ? [firstMissing, day] : [day]
+    })
+    const encode = { x: 0, y: 1, tooltip: 1 }
     const series: EChartsOption['series'] = [{
       name: '本期', type: 'line', smooth: false, showSymbol: days.length <= 14,
       symbolSize: 6, lineStyle: { width: 2, color: green }, itemStyle: { color: green },
       areaStyle: { color: 'rgba(51,115,91,.10)' },
-      data: values,
+      encode, data: days.map(day => [day, currentValues.get(day) ?? null]),
     }]
-    if (previous?.values?.length) {
+    if (previousValues.size) {
       series.push({
         name: '对照期', type: 'line', smooth: false, showSymbol: false,
         lineStyle: { width: 1.5, color: lightGreen, type: 'dashed' }, itemStyle: { color: lightGreen },
-        data: previous.values,
+        encode, data: days.map(day => [day, previousValues.get(day) ?? null]),
       })
     }
     return {
-      color: spec?.kind === 'money' ? [green, lightGreen] : [green, lightGreen],
+      color: [green, lightGreen], useUTC: true,
       grid: { ...grid, bottom: 26, left: 8, right: 18, top: 22 },
-      legend: previous?.values?.length ? { bottom: 0 } : undefined,
-      tooltip: { ...tooltip, trigger: 'axis', valueFormatter: (value) => metricText(spec, Number(value)) },
-      xAxis: { type: 'category', boundaryGap: false, data: days,
-        axisLabel: { color: '#5f7067', formatter: (value: string) => value.slice(5) },
+      legend: previousValues.size ? { bottom: 0 } : undefined,
+      tooltip: { ...tooltip, trigger: 'axis', valueFormatter: metricValueFormatter(spec) },
+      xAxis: { type: 'time', minInterval: dayMs,
+        axisLabel: { color: '#5f7067', formatter: '{MM}-{dd}' },
         axisTick: { show: false }, axisLine: { lineStyle: { color: '#dce4dc' } } },
       yAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: axisLabel(spec?.kind) } },
       series,
     }
-  }, [days, values, spec, previous])
+  }, [start, currentDays, currentData, previousStart, previousDays, previousData, spec])
   return <Chart label={'按日期的' + (spec?.label ?? '指标') + '趋势折线图'} onProduct={() => {}} option={option} />
 }

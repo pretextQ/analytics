@@ -63,7 +63,7 @@ ratios=(RatioSpec("conversion", "单位会话销量比", "units", "sessions"), .
 
 `MetricSpec.parse` 按 `kind` 分派解析器，`RatioSpec.compute` 在两个指标间做除法。加入广告模板和库存模板时，分析和存储代码**零改动**。
 
-按日模板把每天一行折回整期值时，不能假定所有指标都可加。模板用 `aggregation` 声明口径：流量型指标用 `sum`（默认）逐日累加，库存这类时点存量用 `last` 取期末快照。缺少这条声明时，库存看板的「本期可售库存」会把七天的快照相加，得到一个没有任何业务含义的数字。
+模板用 `aggregation` 声明按日行的汇总口径。流量指标用 `sum`（默认）逐日累加，库存等时点存量用 `last` 汇总各实体在所选周期内最近一次快照。明细提供快照日期，预览和看板提示各期有多少实体使用了早于期末的快照。
 
 ### 3.2 金额用整数分
 
@@ -199,7 +199,7 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 - 归因的首个观察句仍以「本期{主指标}低于上期」为固定句式，流量与转化两句已按模板标签生成。
 - `parent_asin` 保留 Amazon 源列的命名，对没有该列的模板恒为空字符串。
 - 单文件 DuckDB，无并发写入控制，超出单用户场景未验证。
-- 趋势折线图把两期各自的第 1..N 天对齐到同一条横轴，未按日历日期对齐；两期天数相同时成立，天数不同时需要按日期对齐。
+- 趋势折线图从两期各自的开始日期按自然日对齐，横轴显示本期日期，缺失点留空。
 - 保存是幂等的，但重复提交同一 `preview_id` 时新填的看板名称会被忽略（沿用首次保存的名称）。
 
 **已解决的早期债务**
@@ -219,7 +219,7 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 建议重点检查：
 
 - `reports.py` 的 `_parse_period`：校验分支较多，注意 `MAX_ERRORS` 截断后的行为。
-- `analysis.py` 的 `_fold`/`_aggregate`：按日行折叠成整期值的唯一入口，任何新的按日模板都要确认 `aggregation` 取值正确。
+- `analysis.py` 的 `_aggregate`/`_total` 将按日行折成整期值。新增按日模板时，确认 `aggregation` 与报表口径一致。
 - `storage.py` 的 `_prepare`：迁移顺序与幂等性，重复打开是否稳定。
 - `analysis.py` 的 `_diagnostics`：阈值比较用 `Fraction`，注意 `None` 分支。
 - `main.py` 的 `joined_view`：粒度检查在前后两侧都做，错误信息需要能定位是哪一侧。

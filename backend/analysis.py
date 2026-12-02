@@ -18,20 +18,7 @@ def _row_metrics(row: ProductRow, template: ReportTemplate) -> dict:
     return metrics
 
 
-def _fold(rows: list[ProductRow], template: ReportTemplate) -> dict[str, int]:
-    """Collapse rows of one entity (or one period) into a single metric mapping.
-
-    Daily templates emit one row per (entity, day). Summing every row is right
-    for flow metrics but wrong for stock levels, where a period value is the
-    latest snapshot rather than the total of seven snapshots.
-    """
-
-    if template.aggregation == "last":
-        ordered = sorted(
-            rows, key=lambda row: row.day or date.min
-        )
-        source = ordered[-1] if ordered else None
-        return {spec.key: source.metrics.get(spec.key, 0) if source else 0 for spec in template.metrics}
+def _sum_rows(rows: list[ProductRow], template: ReportTemplate) -> dict[str, int]:
     return {spec.key: sum(row.metrics.get(spec.key, 0) for row in rows) for spec in template.metrics}
 
 
@@ -40,26 +27,21 @@ def _aggregate(rows: list[ProductRow], template: ReportTemplate) -> ProductRow:
 
     if not rows:
         return ProductRow("", "", "", EMPTY_METRICS)
-    values = _fold(rows, template)
-    return ProductRow(rows[0].entity, rows[0].title, rows[0].parent_asin, values)
+    first = rows[0]
+    if template.aggregation == "last":
+        snapshot = max(rows, key=lambda row: row.day or date.min)
+        return ProductRow(first.entity, first.title, first.parent_asin, snapshot.metrics, snapshot.day)
+    return ProductRow(first.entity, first.title, first.parent_asin, _sum_rows(rows, template))
 
 
 def _total(period: Period, template: ReportTemplate) -> ProductRow:
-    by_entity: dict[str, list[ProductRow]] = {}
-    for row in period.rows:
-        by_entity.setdefault(row.entity, []).append(row)
     if template.aggregation == "last":
-        # A period total of a stock level is the sum of each entity's latest
-        # snapshot, not the sum of every daily snapshot.
-        values = {spec.key: 0 for spec in template.metrics}
-        for rows in by_entity.values():
-            if not rows:
-                continue
-            latest = max(rows, key=lambda row: row.day or date.min)
-            for spec in template.metrics:
-                values[spec.key] += latest.metrics.get(spec.key, 0)
-        return ProductRow("", "", "", values)
-    return ProductRow("", "", "", _fold(period.rows, template))
+        by_entity: dict[str, list[ProductRow]] = {}
+        for row in period.rows:
+            by_entity.setdefault(row.entity, []).append(row)
+        snapshots = [_aggregate(rows, template) for rows in by_entity.values()]
+        return ProductRow("", "", "", _sum_rows(snapshots, template))
+    return ProductRow("", "", "", _sum_rows(period.rows, template))
 
 
 def _relative(current, previous):
@@ -147,8 +129,13 @@ def _diagnostics(
             Fraction(previous.metrics.get(numerator, 0), previous.metrics.get(denominator, 0)),
         )
         if unit_change is not None and unit_change <= DECLINE_THRESHOLD:
-            observations.append(f"每{labels.get(denominator, denominator)}的{primary}较上期下滑至少 10%。")
-            suggestions.append("核查定价和折扣变化。")
+            numerator_label = labels[numerator]
+            denominator_label = labels[denominator]
+            observations.append(f"{numerator_label} ÷ {denominator_label} 的比值较上期下滑至少 10%。")
+            if numerator == rules.primary:
+                suggestions.append("核查定价和折扣变化。")
+            else:
+                suggestions.append(f"核查{numerator_label}和{denominator_label}的变化。")
     if not suggestions:
         suggestions.append("核查日期范围、运营记录与每日数据，定位下滑发生的时间。")
     return observations, suggestions
@@ -178,7 +165,7 @@ def _product(
         observations, suggestions = [], []
     else:
         observations, suggestions = _diagnostics(current, previous, presence, comparison["changes"], template, rules)
-    return {
+    product = {
         "entity": entity,
         "title": current.title or previous.title or entity,
         "parent_asin": current.parent_asin or previous.parent_asin,
@@ -187,6 +174,12 @@ def _product(
         "suggestions": suggestions,
         **comparison,
     }
+    if template.aggregation == "last":
+        product["snapshot_dates"] = {
+            "current": current.day.isoformat() if current.day is not None else None,
+            "previous": previous.day.isoformat() if previous.day is not None else None,
+        }
+    return product
 
 
 def analyze(report: Report, rules_version: str = RULES_VERSION, template: ReportTemplate | None = None) -> dict:
@@ -281,29 +274,22 @@ def joined_series(
         return {(row.entity, row.day): row.metrics for row in rows if row.day is not None}
 
     left, right = index(left_rows), index(right_rows)
-    days = sorted({day for _, day in left} | {day for _, day in right})
-    entities = sorted({entity for entity, _ in left} | {entity for entity, _ in right})
-    pairs = {
-        entity: [
-            {
-                "day": day.isoformat(),
-                "left": left.get((entity, day), {}).get(left_metric),
-                "right": right.get((entity, day), {}).get(right_metric),
-            }
-            for day in days
-        ]
-        for entity in entities
-    }
+    observed = left.keys() | right.keys()
+    days = sorted({day for _, day in observed})
+    pairs: dict[str, list[dict]] = {}
+    for entity, day in sorted(observed):
+        pairs.setdefault(entity, []).append({
+            "day": day.isoformat(),
+            "left": left.get((entity, day), {}).get(left_metric),
+            "right": right.get((entity, day), {}).get(right_metric),
+        })
     return {
-        "entities": entities,
+        "entities": list(pairs),
         "days": [day.isoformat() for day in days],
         "pairs": pairs,
-        "matched": sum(1 for entity in entities for day in days
-                       if (entity, day) in left and (entity, day) in right),
-        "left_only": sum(1 for entity in entities for day in days
-                         if (entity, day) in left and (entity, day) not in right),
-        "right_only": sum(1 for entity in entities for day in days
-                          if (entity, day) not in left and (entity, day) in right),
+        "matched": len(left) + len(right) - len(observed),
+        "left_only": len(observed) - len(right),
+        "right_only": len(observed) - len(left),
         "left_metric": left_metric,
         "right_metric": right_metric,
     }
@@ -322,10 +308,19 @@ def dashboard_summary(report: Report, name: str) -> dict:
 
 def dashboard_view(report: Report, name: str, config: dict, template: ReportTemplate | None = None) -> dict:
     template = template if template is not None else template_for(report.template)
+    analysis = analyze(report, config["rules_version"], template)
+    warnings = list(report.warnings)
+    if template.aggregation == "last":
+        for key, period, label in (("current", report.current, "本期"), ("previous", report.previous, "对照期")):
+            end = period.end.isoformat()
+            snapshot_dates = (product["snapshot_dates"][key] for product in analysis["products"])
+            stale = sum(day is not None and day < end for day in snapshot_dates)
+            if stale:
+                warnings.append(f"{label}有 {stale} 个{template.entity.label}使用早于 {end} 的快照。详见明细中的快照日期。")
     return {
         **dashboard_summary(report, name),
         "fields": report.fields,
-        "warnings": report.warnings,
+        "warnings": warnings,
         "config": config,
         "entity": {"key": template.entity.key, "label": template.entity.label},
         "template_name": template.name,
@@ -337,5 +332,5 @@ def dashboard_view(report: Report, name: str, config: dict, template: ReportTemp
             {"key": spec.key, "label": spec.label, "kind": "ratio", "ratio": True}
             for spec in template.ratios
         ],
-        "analysis": analyze(report, config["rules_version"], template),
+        "analysis": analysis,
     }

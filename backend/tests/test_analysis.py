@@ -116,6 +116,28 @@ class AnalysisTests(TestCase):
         self.assertEqual(point["left"], 40)
         self.assertEqual(point["right"], 7)
 
+    def test_join_only_emits_observed_entity_day_pairs(self):
+        from backend.analysis import joined_series
+
+        first, second = self.current.start, self.current.end
+        left = [
+            ProductRow("A", "", "", {"sales": 0}, first),
+            ProductRow("B", "", "", {"sales": 7}, second),
+        ]
+        right = [
+            ProductRow("A", "", "", {"stock": 4}, first),
+            ProductRow("C", "", "", {"stock": 9}, second),
+        ]
+        result = joined_series(left, right, left_metric="sales", right_metric="stock")
+        self.assertEqual(result["entities"], ["A", "B", "C"])
+        self.assertEqual(result["days"], [first.isoformat(), second.isoformat()])
+        self.assertEqual(result["pairs"], {
+            "A": [{"day": first.isoformat(), "left": 0, "right": 4}],
+            "B": [{"day": second.isoformat(), "left": 7, "right": None}],
+            "C": [{"day": second.isoformat(), "left": None, "right": 9}],
+        })
+        self.assertEqual((result["matched"], result["left_only"], result["right_only"]), (1, 1, 1))
+
     def test_link_metric_must_be_a_declared_metric(self):
         broken = ReportTemplate(
             key="badlink-v1", name="坏关联", site="US", currency="USD",

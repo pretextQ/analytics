@@ -1,4 +1,4 @@
-import { useId } from 'react'
+import { useId, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import type { ChartConfig, Comparison, Dashboard, DashboardConfig, Joined, MetricSpec, Product } from './api'
 import { ChangeChart, CompareChart, CompositionChart, DualAxisChart, TrendChart } from './Charts'
@@ -7,11 +7,17 @@ import { changeTone, metricText, periodText, presenceText, productName, ratioTex
 type ReportProps = { report: Dashboard; onProduct: (entity: string) => void }
 
 export function ReportPills({ report }: { report: Dashboard }) {
-  return <div className="report-pills">
-    <span className="chip positive">{report.site === 'US' ? '美国站' : report.site} · {report.currency}</span>
-    <span className="chip"><b>本期</b>{periodText(report.periods.current)}</span>
-    <span className="chip"><b>对照期</b>{periodText(report.periods.previous)}</span>
-  </div>
+  return <>
+    <div className="report-pills">
+      <span className="chip positive">{report.site === 'US' ? '美国站' : report.site} · {report.currency}</span>
+      <span className="chip"><b>本期</b>{periodText(report.periods.current)}</span>
+      <span className="chip"><b>对照期</b>{periodText(report.periods.previous)}</span>
+    </div>
+    {report.aggregation === 'last' && <section className="notice" aria-label="库存汇总口径">
+      各期合计使用每个{report.entity.label}在该期内最近一次有记录的快照。
+      {report.warnings.length > 0 && <ul>{report.warnings.map(warning => <li key={warning}>{warning}</li>)}</ul>}
+    </section>}
+  </>
 }
 
 function MetricCards({ comparison, config, specs }: {
@@ -57,8 +63,10 @@ function ProductTable({ products, onProduct, specs, entityLabel }: {
           <small>{product.entity}</small>
         </th>
         <td><span className={'chip ' + (product.presence === 'both' ? '' : 'subtle-warn')}>{presenceText[product.presence]}</span></td>
-        <td className="number">{primary && metricText(primary, product.previous[primary.key])}</td>
-        <td className="number">{primary && metricText(primary, product.current[primary.key])}</td>
+        <td className="number">{primary && metricText(primary, product.previous[primary.key])}
+          {product.snapshot_dates && <small>快照 {product.snapshot_dates.previous ?? '无记录'}</small>}</td>
+        <td className="number">{primary && metricText(primary, product.current[primary.key])}
+          {product.snapshot_dates && <small>快照 {product.snapshot_dates.current ?? '无记录'}</small>}</td>
         <td className={'number ' + (primary ? changeTone(product.changes[primary.key]) : '')}>
           {primary && signedText(primary, product.changes[primary.key].absolute)}
           <small>{primary && relativeText(product.changes[primary.key])}</small></td>
@@ -166,11 +174,15 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
         <h2>{primary?.label}每日趋势</h2>
         <span className="chip">{report.periods.current.grain === 'daily' ? '每日明细' : '按日汇总'}</span>
       </div>
-      <p>本期 {report.analysis.timeseries.days.length} 天的{primary?.label}走势，数据来自按日导出的明细。</p>
-      <TrendChart days={report.analysis.timeseries.days}
-        values={report.analysis.timeseries.series[trendMetric] ?? []}
+      <p>本期有 {report.analysis.timeseries.days.length} 天的{primary?.label}明细，两期从各自的开始日期按天对齐。</p>
+      <TrendChart current={{
+          start: report.periods.current.start,
+          days: report.analysis.timeseries.days,
+          values: report.analysis.timeseries.series[trendMetric] ?? [],
+        }}
         previous={report.analysis.timeseries.previous?.series[trendMetric]?.length
           ? {
+            start: report.periods.previous.start,
             days: report.analysis.timeseries.previous.days,
             values: report.analysis.timeseries.previous.series[trendMetric] ?? [],
           }
@@ -209,6 +221,9 @@ export function ProductDetail({ report, product, backLink }: { report: Dashboard
       {backLink}
     </header>
     <ReportPills report={report} />
+    {product.snapshot_dates && <p className="table-note">
+      库存快照 · 对照期 {product.snapshot_dates.previous ?? '无记录'} · 本期 {product.snapshot_dates.current ?? '无记录'}
+    </p>}
     <MetricCards comparison={product} config={report.config} specs={report.metrics} />
     <div className="overview-grid">
       <section className="card">
@@ -253,12 +268,25 @@ export function ProductDetail({ report, product, backLink }: { report: Dashboard
 export function Linked({ joined, onBack, onUnlink }: {
   joined: Joined
   onBack: ReactNode
-  onUnlink: () => void
+  onUnlink?: () => void
 }) {
   const { left, right, join } = joined
   const leftSpec = join.left_label
   const rightSpec = join.right_label
   const entityLabel = left.entity.label
+  const entityId = useId()
+  const [entity, setEntity] = useState(join.entities[0] ?? '')
+  const [page, setPage] = useState(0)
+  const points = join.pairs[entity] ?? []
+  const pageSize = 50
+  const pageCount = Math.ceil(points.length / pageSize)
+  const chartValues = useMemo(() => {
+    const byDay = new Map(points.map(point => [point.day, point]))
+    return {
+      left: join.days.map(day => byDay.get(day)?.left ?? null),
+      right: join.days.map(day => byDay.get(day)?.right ?? null),
+    }
+  }, [join.days, points])
   return <>
     <header className="page-title">
       <div><h1>{left.name} · {right.name}</h1>
@@ -280,14 +308,20 @@ export function Linked({ joined, onBack, onUnlink }: {
     <section className="card chart-card">
       <h2>{leftSpec.label}与{rightSpec.label}联动</h2>
       <p>左轴为{leftSpec.label}，右轴为{rightSpec.label}，按日对齐。</p>
-      {join.entities.map(entity => <div key={entity}>
-        <h3>{entity}</h3>
-        <DualAxisChart days={join.days}
-          left={join.pairs[entity].map(point => point.left)}
-          right={join.pairs[entity].map(point => point.right)}
+      {entity && <>
+        <div className="title-actions">
+          <label htmlFor={entityId}>查看{entityLabel}</label>
+          <select id={entityId} value={entity} onChange={event => {
+            setEntity(event.target.value)
+            setPage(0)
+          }}>
+            {join.entities.map(item => <option key={item} value={item}>{item}</option>)}
+          </select>
+        </div>
+        <DualAxisChart days={join.days} left={chartValues.left} right={chartValues.right}
           leftSpec={leftSpec} rightSpec={rightSpec}
           label={entity + '的' + leftSpec.label + '与' + rightSpec.label + '联动折线图'} />
-      </div>)}
+      </>}
     </section>
     <section className="card">
       <h2>关联明细</h2>
@@ -296,18 +330,23 @@ export function Linked({ joined, onBack, onUnlink }: {
           <thead><tr><th scope="col">{entityLabel}</th><th scope="col">日期</th>
             <th scope="col" className="number">{leftSpec.label}</th>
             <th scope="col" className="number">{rightSpec.label}</th></tr></thead>
-          <tbody>{join.entities.flatMap(entity => join.pairs[entity].map(point => <tr key={entity + point.day}>
+          <tbody>{points.slice(page * pageSize, (page + 1) * pageSize).map(point => <tr key={point.day}>
             <th scope="row">{entity}</th>
             <td>{point.day}</td>
             <td className="number">{metricText(leftSpec, point.left)}</td>
             <td className="number">{metricText(rightSpec, point.right)}</td>
-          </tr>))}</tbody>
+          </tr>)}</tbody>
         </table>
       </div>
+      {pageCount > 1 && <div className="title-actions">
+        <button className="button" disabled={page === 0} onClick={() => setPage(page - 1)}>上一页</button>
+        <span>第 {page + 1} / {pageCount} 页</span>
+        <button className="button" disabled={page + 1 >= pageCount} onClick={() => setPage(page + 1)}>下一页</button>
+      </div>}
     </section>
-    <div className="title-actions">
+    {onUnlink && <div className="title-actions">
       <button className="button" onClick={onUnlink}>解除关联</button>
-    </div>
+    </div>}
   </>
 }
 
@@ -352,7 +391,7 @@ export function Explore({ report, onProduct, onConfig, busy, notice }: ReportPro
         </div>
         <dl className="explore-facts">
           <div><dt>分组字段</dt><dd>{report.entity.label}</dd></div>
-          <div><dt>汇总方式</dt><dd>{report.aggregation === 'last' ? '取期末快照' : '求和'}</dd></div>
+          <div><dt>汇总方式</dt><dd>{report.aggregation === 'last' ? '汇总各实体最近快照' : '求和'}</dd></div>
           <div><dt>周期</dt><dd>{chart === 'bar' ? '本期与对照期' : '本期'}</dd></div>
         </dl>
       </section>

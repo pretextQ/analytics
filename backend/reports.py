@@ -77,7 +77,7 @@ class ReportTemplate:
     link_metric: str = ""
     # How daily rows collapse into one period value. Flow metrics (sales,
     # sessions) add up; stock levels (inventory) do not, so they take the last
-    # day of the period instead of a meaningless sum of snapshots.
+    # recorded day for each entity in the period.
     aggregation: str = "sum"
 
     @property
@@ -113,6 +113,7 @@ AMAZON_US = ReportTemplate(
     name="亚马逊美国站商品周报",
     site="US",
     currency="USD",
+    marketplace_field="site",
     fields=(
         Field("asin", "子 ASIN", True, ("(Child) ASIN", "Child ASIN", "子 ASIN", "（子）ASIN", "（子 ASIN）")),
         Field("sales_cents", "订购商品销售额", True, ("Ordered Product Sales", "订购商品销售额", "已订购商品销售额")),
@@ -173,6 +174,7 @@ AMAZON_DAILY = ReportTemplate(
     name="亚马逊美国站每日明细",
     site="US",
     currency="USD",
+    marketplace_field="site",
     fields=(
         Field("asin", "子 ASIN", True, ("(Child) ASIN", "Child ASIN", "子 ASIN", "（子）ASIN", "（子 ASIN）")),
         Field("date", "日期", True, ("Date", "Day", "Report Date", "日期")),
@@ -205,6 +207,7 @@ AMAZON_INVENTORY = ReportTemplate(
     entity=EntitySpec("asin", "子 ASIN", r"[A-Z0-9]{10}"),
     title_field="title",
     parent_field="",
+    marketplace_field="site",
     date_field="date",
     fields=(
         Field("asin", "子 ASIN", True, ("(Child) ASIN", "Child ASIN", "子 ASIN", "（子）ASIN", "（子 ASIN）")),

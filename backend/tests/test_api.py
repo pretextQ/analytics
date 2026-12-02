@@ -145,6 +145,30 @@ class ReportApiTests(TestCase):
         self.assertEqual(saved.status_code, 201, saved.text)
         self.assertEqual(len(client.get("/api/dashboards").json()["dashboards"]), 2)
 
+    def test_interrupted_daily_schema_migration_recovers_both_tables(self):
+        import duckdb
+
+        saved = self.save_demo("amazon-us-sales-traffic-v1", "迁移恢复")
+        with duckdb.connect(str(self.database)) as connection:
+            connection.execute("""
+                CREATE TABLE report_entities_preday AS
+                    SELECT dashboard_id, period, entity, title, parent FROM report_entities;
+                CREATE TABLE report_metrics_preday AS
+                    SELECT dashboard_id, period, entity, metric, value FROM report_metrics;
+                DROP TABLE report_entities;
+                DELETE FROM report_metrics WHERE metric != 'units';
+            """)
+
+        endpoint = f"/api/dashboards/{saved['id']}"
+        response = self.client.get(endpoint)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), saved)
+        self.assertEqual(self.client.get(endpoint).json(), saved)
+
+        with duckdb.connect(str(self.database)) as connection:
+            for table in ("report_entities_preday", "report_metrics_preday"):
+                self.assertFalse(DashboardStore._has_table(connection, table))
+
     def test_saved_dashboard_accepts_custom_and_updated_names(self):
         preview = self.preview().json()
         saved = self.client.post("/api/dashboards", json={
@@ -198,6 +222,27 @@ class ReportApiTests(TestCase):
                 self.assertEqual(result.status_code, 422, result.text)
                 self.assertTrue(result.json()["detail"]["errors"])
 
+    def test_csv_marketplace_is_checked_for_each_product_template(self):
+        for template, columns, current_values, previous_values in (
+            ("amazon-us-sales-traffic-v1", "Sessions - Total,Units Ordered,Ordered Product Sales",
+             "2,1,3.50", "2,1,3.50"),
+            ("amazon-us-daily-v1", "Date,Sessions - Total,Units Ordered,Ordered Product Sales",
+             "2026-11-23,2,1,3.50", "2026-11-16,2,1,3.50"),
+            ("amazon-us-inventory-v1", "Date,Available,Inbound",
+             "2026-11-23,2,1", "2026-11-16,3,1"),
+        ):
+            with self.subTest(template=template):
+                header = f"(Child) ASIN,Marketplace,{columns}\n"
+                previous = header + f"B0TEST0001,US,{previous_values}\n"
+                allowed = self.preview(header + f"B0TEST0001,Amazon.com,{current_values}\n",
+                                       previous, template=template)
+                self.assertEqual(allowed.status_code, 200, allowed.text)
+                rejected = self.preview(header + f"B0TEST0001,GB,{current_values}\n",
+                                        previous, template=template)
+                self.assertEqual(rejected.status_code, 422, rejected.text)
+                error = rejected.json()["detail"]["errors"][0]
+                self.assertEqual((error["period"], error["row"], error["field"]), ("current", 2, "站点"))
+
     def test_currency_metadata_and_malformed_row(self):
         current = HEADERS.rstrip("\n") + ",Currency\nB0TEST0001,A,0,1,$1,EUR\n"
         previous = HEADERS + "B0TEST0002,B,1,2,$1,234.56\n"
@@ -244,6 +289,16 @@ class ReportApiTests(TestCase):
         ok = self.client.patch(f"{endpoint}/config", json={"explore_metric": "impressions"})
         self.assertEqual(ok.status_code, 200, ok.text)
         self.assertEqual(ok.json()["config"]["explore_metric"], "impressions")
+
+    def test_ad_decline_explains_click_cost_using_the_calculated_metrics(self):
+        header = "Campaign Name,Spend,Sales,Clicks,Impressions,Units\n"
+        current = header + "Brand,5,90,5,50,1\n"
+        previous = header + "Brand,20,100,10,100,1\n"
+        response = self.preview(current, previous, template="amazon-ads-campaign-v1")
+        self.assertEqual(response.status_code, 200, response.text)
+        observations = response.json()["analysis"]["declines"][0]["observations"]
+        self.assertIn("广告花费 ÷ 点击量 的比值较上期下滑至少 10%。", observations)
+        self.assertFalse(any("广告销售额 ÷ 点击量" in item for item in observations))
 
     def test_daily_template_exposes_a_time_series(self):
         response = self.client.post("/api/preview/demo?template=amazon-us-daily-v1")
@@ -369,6 +424,21 @@ class ReportApiTests(TestCase):
         self.assertEqual(response.status_code, 422, response.text)
         self.assertIn("按日明细", response.json()["detail"]["message"])
 
+    def test_link_rejects_period_granularity_before_saving(self):
+        daily = self.save_demo("amazon-us-daily-v1", "每日销售")
+        weekly = self.save_demo("amazon-us-sales-traffic-v1", "周报")
+        summaries = self.client.get("/api/dashboards").json()["dashboards"]
+        self.assertEqual({board["id"]: board["linkable"] for board in summaries}, {
+            daily["id"]: True, weekly["id"]: False,
+        })
+        for left, right, invalid_side in ((daily, weekly, "右侧"), (weekly, daily, "左侧")):
+            with self.subTest(invalid_side=invalid_side):
+                path = f"/api/dashboards/{left['id']}/links"
+                result = self.client.post(path, json={"dashboard_id": right["id"]})
+                self.assertEqual(result.status_code, 422, result.text)
+                self.assertIn(f"{invalid_side}看板不是按日明细", result.json()["detail"]["message"])
+                self.assertEqual(self.client.get(path).json()["links"], [])
+
     def test_link_rejects_self_and_missing_dashboards(self):
         daily = self.save_demo("amazon-us-daily-v1", "每日销售")
         self.assertEqual(
@@ -476,6 +546,28 @@ class ReportApiTests(TestCase):
         )
         # 7 daily snapshots must not be added together: 1430 is the last day.
         self.assertEqual(inventory["totals"]["current"]["available"], 1430)
+
+    def test_inventory_discloses_older_snapshots_in_preview_and_saved_dashboard(self):
+        header = "(Child) ASIN,Date,Available,Inbound\n"
+        current = header + "B0TEST0001,2026-11-23,100,0\nB0TEST0002,2026-11-29,5,0\n"
+        previous = header + "B0TEST0001,2026-11-22,20,0\n"
+        response = self.preview(current, previous, template="amazon-us-inventory-v1")
+        self.assertEqual(response.status_code, 200, response.text)
+        preview = response.json()
+        analysis = preview["analysis"]
+        self.assertEqual(analysis["totals"]["current"]["available"], 105)
+        self.assertEqual(analysis["timeseries"]["series"]["available"][-1], 5)
+        items = {item["entity"]: item for item in analysis["products"]}
+        self.assertEqual(items["B0TEST0001"]["snapshot_dates"],
+                         {"current": "2026-11-23", "previous": "2026-11-22"})
+        self.assertEqual(items["B0TEST0002"]["snapshot_dates"],
+                         {"current": "2026-11-29", "previous": None})
+        self.assertIn("本期有 1 个子 ASIN使用早于 2026-11-29 的快照。详见明细中的快照日期。",
+                      preview["warnings"])
+        saved = self.client.post("/api/dashboards", json={"preview_id": preview["preview_id"]})
+        self.assertEqual(saved.status_code, 201, saved.text)
+        self.assertEqual(saved.json()["warnings"], preview["warnings"])
+        self.assertEqual(saved.json()["analysis"], analysis)
 
     def test_link_returns_the_stored_orientation(self):
         def save(template, name):

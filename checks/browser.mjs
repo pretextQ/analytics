@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,7 +17,7 @@ const host = '127.0.0.1';
 const base = `http://${host}:${webPort}`;
 const api = `http://${host}:${apiPort}/api`;
 const data = await mkdtemp(join(tmpdir(), 'lanshu-browser-'));
-const env = { ...process.env, LANSHU_DATA_DIR: data };
+const env = { ...process.env, LANSHU_DATA_DIR: data, LANSHU_API_PORT: String(apiPort) };
 const python = process.env.LANSHU_PYTHON ?? 'python';
 let server;
 let vite;
@@ -91,7 +91,11 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 1050 } });
   page.setDefaultTimeout(12_000);
   const crashes = [];
+  let echartsModule;
   page.on('pageerror', (error) => crashes.push(error.message));
+  page.on('response', (response) => {
+    if (new URL(response.url()).pathname.endsWith('/echarts_core.js')) echartsModule = response.url();
+  });
   await page.goto(base);
   await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
   await page.getByLabel('对照期开始日期').fill('2026-11-16');
@@ -172,12 +176,38 @@ try {
 
   await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
   await page.getByLabel('报表模板').selectOption({ label: '亚马逊美国站每日明细' });
-  await page.getByRole('button', { name: /使用(?:示例|模拟)数据/ }).click();
+  await page.getByLabel('对照期开始日期').fill('2026-11-16');
+  await page.getByLabel('对照期结束日期').fill('2026-11-22');
+  await page.getByLabel('本期开始日期').fill('2026-11-23');
+  await page.getByLabel('本期结束日期').fill('2026-11-29');
+  const previousDaily = await readFile(join(root, 'samples', 'amazon-daily-previous.csv'), 'utf8');
+  await page.getByLabel('对照期 CSV').setInputFiles({
+    name: 'amazon-daily-previous-with-gap.csv', mimeType: 'text/csv',
+    buffer: Buffer.from(previousDaily.split('\n').filter(line => !line.startsWith('2026-11-17,')).join('\n')),
+  });
+  await page.getByLabel('本期 CSV').setInputFiles(join(root, 'samples', 'amazon-daily-current.csv'));
+  await previewButton.click();
+  await page.getByRole('heading', { name: '确认报表' }).waitFor();
   await page.getByText(/amazon-daily-current\.csv/).first().waitFor();
   await page.getByRole('button', { name: /保存.*(?:看板|报表)|生成看板/ }).click();
   await page.getByRole('heading', { name: /^亚马逊美国站每日明细/ }).waitFor();
   await page.getByText(/每日趋势/).first().waitFor();
-  await page.locator('[data-chart-label="按日期的销售额趋势折线图"]').waitFor();
+  const trend = page.locator('[data-chart-label="按日期的销售额趋势折线图"]');
+  await trend.locator('canvas').first().waitFor();
+  assert.ok(echartsModule, 'ECharts module was not loaded');
+  const trendData = await trend.evaluate(async (element, moduleUrl) => {
+    const chart = (await import(moduleUrl)).getInstanceByDom(element);
+    const { series, tooltip } = chart.getOption();
+    return { previous: series.find(item => item.name === '对照期').data,
+      missing: tooltip[0].valueFormatter(null), zero: tooltip[0].valueFormatter(0) };
+  }, echartsModule);
+  assert.deepEqual(trendData.previous.slice(0, 3), [
+    [Date.parse('2026-11-23'), 76218],
+    [Date.parse('2026-11-24'), null],
+    [Date.parse('2026-11-25'), 71661],
+  ], 'previous sales must stay on the corresponding calendar day after a missing date');
+  assert.equal(trendData.missing, '—');
+  assert.equal(trendData.zero, '$0.00');
   assert.equal((await saved()).length, 3, 'daily dashboard was not saved');
 
   await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
@@ -186,21 +216,106 @@ try {
   await page.getByText(/amazon-inventory-current\.csv/).first().waitFor();
   await page.getByRole('button', { name: /保存.*(?:看板|报表)|生成看板/ }).click();
   await page.getByRole('heading', { name: /^亚马逊美国站每日库存/ }).waitFor();
-  assert.equal((await saved()).length, 4, 'inventory dashboard was not saved');
+  const allBoards = await saved();
+  assert.equal(allBoards.length, 4, 'inventory dashboard was not saved');
+  const stockBoard = allBoards.find(item => item.template === 'amazon-us-inventory-v1');
+  assert.ok(stockBoard, 'inventory dashboard was not found');
+  assert.equal(await page.getByRole('button', { name: /关联「(?:重命名核对|亚马逊美国站广告活动周报)/ }).count(), 0,
+    'weekly boards cannot be offered as link targets');
 
   const linkButton = page.getByRole('button', { name: /^关联「亚马逊美国站每日明细/ });
   await linkButton.click();
   await page.getByRole('heading', { name: /报表关联|·/ }).first().waitFor();
   await page.getByText(/与销售额联动/).waitFor();
-  await page.locator('[data-chart-label$="联动折线图"]').first().waitFor();
+  const joinedChart = page.locator('[data-chart-label$="联动折线图"]').first();
+  await joinedChart.locator('canvas').first().waitFor();
+  const linkedNumbers = await joinedChart.evaluate(async (element, moduleUrl) => {
+    const chart = (await import(moduleUrl)).getInstanceByDom(element);
+    const { series, yAxis } = chart.getOption();
+    return {
+      axis: yAxis[1].axisLabel.formatter(10000),
+      inventory: series[0].tooltip.valueFormatter(series[0].data[0]),
+      sales: series[1].tooltip.valueFormatter(series[1].data[0]),
+      missing: series[1].tooltip.valueFormatter(null),
+    };
+  }, echartsModule);
+  assert.deepEqual(linkedNumbers, { axis: '$100', inventory: '820', sales: '$194.37', missing: '—' });
   await page.getByText(/共 21 个匹配点/).waitFor();
+  assert.equal(await page.locator('[data-chart-label$="联动折线图"]').count(), 1,
+    'only the selected entity should have a mounted chart');
+  await page.getByLabel('查看子 ASIN').selectOption('B0DEMO1002');
+  await page.locator('[data-chart-label^="B0DEMO1002的"][data-chart-label$="联动折线图"]').waitFor();
+  assert.equal(await page.getByRole('rowheader', { name: 'B0DEMO1001', exact: true }).count(), 0);
+  assert.equal(await page.getByRole('rowheader', { name: 'B0DEMO1002', exact: true }).count(), 7);
+
+  const salesBoard = allBoards.find(item => item.template === 'amazon-us-daily-v1');
+  assert.ok(salesBoard);
+  const altPreview = await fetch(`${api}/preview/demo?template=amazon-us-daily-v1`, { method: 'POST' });
+  assert.ok(altPreview.ok);
+  const altSave = await fetch(`${api}/dashboards`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ preview_id: (await altPreview.json()).preview_id, name: '另一个销售看板' }),
+  });
+  assert.ok(altSave.ok);
+  const alternate = await altSave.json();
+  const linkListUrl = `${api}/dashboards/${stockBoard.id}/links`;
+  assert.ok((await fetch(linkListUrl, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dashboard_id: alternate.id }),
+  })).ok);
+
+  const pendingUrl = `${base}/api/dashboards/${stockBoard.id}/joined/${alternate.id}`;
+  let releaseJoin;
+  const holdJoin = new Promise(resolve => { releaseJoin = resolve; });
+  const joinRequested = page.waitForRequest(pendingUrl);
+  await page.route(pendingUrl, async request => {
+    await holdJoin;
+    await request.continue();
+  });
+  const openPair = (right) => page.evaluate(([left, right]) => {
+    window.location.hash = `#/linked/${left}/${right}`;
+  }, [stockBoard.id, right]);
+  await openPair(alternate.id);
+  try {
+    await joinRequested;
+    await page.getByText('正在关联看板…', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('heading', { name: `${stockBoard.name} · ${salesBoard.name}` }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: '解除关联', exact: true }).count(), 0);
+  } finally {
+    releaseJoin();
+  }
+  await page.getByRole('heading', { name: `${stockBoard.name} · ${alternate.name}` }).waitFor();
+  await page.unroute(pendingUrl);
+  await page.getByRole('button', { name: '解除关联', exact: true }).click();
+  await page.getByRole('heading', { name: stockBoard.name, exact: true }).waitFor();
+  const currentLinks = await fetch(linkListUrl);
+  assert.ok(currentLinks.ok);
+  assert.deepEqual((await currentLinks.json()).links.map(item => item.dashboard_id), [salesBoard.id]);
+
+  await openPair('missing');
+  await page.getByRole('alert').getByText('找不到要关联的看板。').waitFor();
+  assert.equal(await page.getByRole('button', { name: '重试' }).count(), 1);
+  await page.getByRole('link', { name: '返回看板' }).click();
+  await page.getByRole('heading', { name: stockBoard.name, exact: true }).waitFor();
 
   const usBoard = boards[0].id;
   await page.evaluate((id) => { window.location.hash = '#/dashboard/' + id }, usBoard);
   await page.getByRole('heading', { name: '重命名核对', exact: true }).waitFor();
 
   await stop(server);
+  const seedLegacyLink = start(python, ['-c',
+    'import sys; from backend.storage import DashboardStore; DashboardStore().link(sys.argv[1], sys.argv[2])',
+    usBoard, stockBoard.id]);
+  const [seedExitCode] = await once(seedLegacyLink, 'exit');
+  assert.equal(seedExitCode, 0, 'could not seed a legacy invalid link');
   await startApi();
+  await page.reload();
+  const removeLegacyLink = page.getByRole('button', { name: '解除与「' + stockBoard.name + '」的关联' });
+  await removeLegacyLink.click();
+  await removeLegacyLink.waitFor({ state: 'detached' });
+  const weeklyLinks = await fetch(`${api}/dashboards/${usBoard}/links`);
+  assert.ok(weeklyLinks.ok);
+  assert.deepEqual((await weeklyLinks.json()).links, [], 'legacy link was not removed from the weekly dashboard');
   await page.evaluate((id) => { window.location.hash = '#/explore/' + id }, usBoard);
   await page.reload();
   await page.getByRole('heading', { name: /^数据探索$/ }).waitFor();

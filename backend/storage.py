@@ -11,7 +11,7 @@ import duckdb
 
 from .analysis import dashboard_view
 from .models import Period, ProductRow, Report
-from .reports import template_for
+from .reports import TEMPLATES, template_for
 
 HEADER_COLUMNS = (
     "id", "name", "template", "site", "currency", "is_demo", "created_at",
@@ -87,6 +87,8 @@ def data_directory() -> Path:
 
 def _summary(record: dict) -> dict:
     overview = {key: record[key] for key in HEADER_COLUMNS[:6]}
+    template = TEMPLATES.get(record["template"])
+    overview["linkable"] = bool(template and template.daily and template.linkable_metric)
     overview["created_at"] = record["created_at"].replace(tzinfo=timezone.utc).isoformat()
     overview["periods"] = {
         key: {
@@ -169,33 +171,35 @@ class DashboardStore:
         under the period sentinel.
         """
 
-        if not DashboardStore._has_table(connection, table):
+        backup = f"{table}_preday"
+        tables = dict(connection.execute(
+            "SELECT table_name, bool_or(column_name = 'day') FROM information_schema.columns"
+            " WHERE table_schema = current_schema() AND table_name IN (?, ?)"
+            " GROUP BY table_name", [table, backup],
+        ).fetchall())
+        needs_rename = tables.get(table) is False
+        if not needs_rename and backup not in tables:
             return
-        columns = connection.execute(
-            "SELECT column_name FROM information_schema.columns"
-            " WHERE table_schema = current_schema() AND table_name = ?", [table]
-        ).fetchall()
-        if any(name == "day" for (name,) in columns):
-            return
-        connection.execute(f"ALTER TABLE {table} RENAME TO {table}_preday")
-        connection.execute(SCHEMA)
-        if table == "report_entities":
-            connection.execute(
-                """
-                INSERT INTO report_entities (dashboard_id, period, entity, day, title, parent)
-                SELECT dashboard_id, period, entity, DATE '0001-01-01', title, parent
-                FROM report_entities_preday
-                """
-            )
-        else:
-            connection.execute(
-                """
-                INSERT INTO report_metrics (dashboard_id, period, entity, day, metric, value)
-                SELECT dashboard_id, period, entity, DATE '0001-01-01', metric, value
-                FROM report_metrics_preday
-                """
-            )
-        connection.execute(f"DROP TABLE {table}_preday")
+
+        details = "title, parent" if table == "report_entities" else "metric, value"
+        connection.execute("BEGIN TRANSACTION")
+        try:
+            if needs_rename:
+                connection.execute(f"ALTER TABLE {table} RENAME TO {backup}")
+            connection.execute(SCHEMA)
+            # An older build could stop before copying, or after copying but
+            # before dropping the backup. Preserve any rows already in place.
+            connection.execute(f"""
+                INSERT INTO {table} (dashboard_id, period, entity, day, {details})
+                SELECT dashboard_id, period, entity, DATE '0001-01-01', {details}
+                FROM {backup}
+                ON CONFLICT DO NOTHING
+            """)
+            connection.execute(f"DROP TABLE {backup}")
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
 
     @staticmethod
     def _has_table(connection, name: str) -> bool:

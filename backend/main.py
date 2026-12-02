@@ -271,16 +271,25 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
             raise _error(404, "找不到所选看板。")
         return {"links": storage.links(dashboard_id)}
 
+    def _link_template(view: dict, side: str) -> ReportTemplate:
+        template = template_for(view["template"])
+        if not template.daily or not view["analysis"]["timeseries"]["available"]:
+            raise _error(422, f"{side}看板不是按日明细，无法按日期关联。")
+        if not template.linkable_metric:
+            raise _error(422, f"{side}看板的模板没有可关联的指标。")
+        return template
+
     @app.post("/api/dashboards/{dashboard_id}/links", status_code=201)
     def create_link(dashboard_id: str, payload: LinkPayload) -> dict:
         left = storage.get(dashboard_id)
         right = storage.get(payload.dashboard_id)
         if left is None or right is None:
             raise _error(404, "找不到要关联的看板。")
-        try:
-            link = storage.link(dashboard_id, payload.dashboard_id)
-        except ValueError as error:
-            raise _error(422, str(error)) from None
+        if dashboard_id == payload.dashboard_id:
+            raise _error(422, "不能关联同一张看板。")
+        _link_template(left, "左侧")
+        _link_template(right, "右侧")
+        link = storage.link(dashboard_id, payload.dashboard_id)
         if link is None:
             raise _error(404, "找不到要关联的看板。")
         return link
@@ -297,15 +306,10 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
         right = storage.get(other_id)
         if left is None or right is None:
             raise _error(404, "找不到要关联的看板。")
-        for label, view in (("左侧", left), ("右侧", right)):
-            if not view["analysis"]["timeseries"]["available"]:
-                raise _error(422, f"{label}看板不是按日明细，无法按日期关联。")
-        left_template = template_for(left["template"])
-        right_template = template_for(right["template"])
+        left_template = _link_template(left, "左侧")
+        right_template = _link_template(right, "右侧")
         left_metric = left_template.linkable_metric
         right_metric = right_template.linkable_metric
-        if not left_metric or not right_metric:
-            raise _error(422, "该模板没有可关联的指标。")
         join = joined_series(
             storage.period_rows(dashboard_id, "current"),
             storage.period_rows(other_id, "current"),

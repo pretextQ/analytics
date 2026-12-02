@@ -12,6 +12,7 @@ export type Product = Comparison & {
   title: string
   parent_asin: string | null
   presence: 'both' | 'current_only' | 'previous_only'
+  snapshot_dates?: Record<PeriodKey, string | null>
   observations: string[]
   suggestions: string[]
 }
@@ -30,9 +31,10 @@ export type DashboardSummary = {
   site: string
   currency: string
   is_demo: boolean
+  linkable: boolean
   periods: Record<PeriodKey, Period>
 }
-type Report = Omit<DashboardSummary, 'id' | 'created_at'> & {
+type Report = Omit<DashboardSummary, 'id' | 'created_at' | 'linkable'> & {
   fields: Record<PeriodKey, Field[]>
   warnings: string[]
   config: DashboardConfig
@@ -57,7 +59,7 @@ type Report = Omit<DashboardSummary, 'id' | 'created_at'> & {
     }
   }
 }
-export type Dashboard = Report & Pick<DashboardSummary, 'id' | 'created_at'>
+export type Dashboard = Report & Pick<DashboardSummary, 'id' | 'created_at' | 'linkable'>
 export type Preview = Report & { preview_id: string; template_key: string }
 export type TemplateInfo = {
   key: string
