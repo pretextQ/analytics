@@ -5,7 +5,7 @@ import { init, use } from 'echarts/core'
 import type { EChartsType } from 'echarts/core'
 import type { EChartsOption } from 'echarts'
 import { CanvasRenderer } from 'echarts/renderers'
-import type { MetricKind, MetricSpec, Product } from './api'
+import type { MetricKind, MetricSpec, Product, Trend } from './api'
 import { metricText, productName, signedText } from './format'
 
 use([BarChart, LineChart, PieChart, AriaComponent, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
@@ -106,6 +106,55 @@ export function ChangeChart({ rows: provided, metric, spec, entityLabel, onProdu
   return <Chart label={'各' + entityLabel + '的两期' + (spec?.label ?? metric) + '变化条形图'} onProduct={onProduct} option={option} />
 }
 
+/** Multi-period trend: one metric across consecutive stored periods. */
+export function MultiPeriodChart({ trend, spec }: { trend: Trend; spec?: MetricSpec }) {
+  const option = useMemo<EChartsOption>(() => {
+    const labels = trend.periods.map(point => point.start.slice(5).replace('-', '/'))
+    const format = (value: unknown) =>
+      metricText(spec, typeof value === 'number' && Number.isFinite(value) ? value : null)
+    const percent = (value: number | null) =>
+      value === null ? '—' : (value > 0 ? '+' : '') + (value * 100).toFixed(2) + '%'
+    return {
+      tooltip: {
+        ...tooltip,
+        trigger: 'axis',
+        formatter: (params: unknown) => {
+          const list = params as { dataIndex: number }[]
+          const point = trend.periods[list[0]?.dataIndex ?? 0]
+          if (!point) return ''
+          return [
+            point.start + ' 至 ' + point.end,
+            (spec?.label ?? trend.metric) + '：' + format(point.value),
+            '环比：' + percent(point.change.relative),
+            '来源：' + point.filename,
+          ].join('\n')
+        },
+      },
+      grid: { ...grid, top: 30 },
+      xAxis: {
+        type: 'category' as const,
+        data: labels,
+        boundaryGap: false,
+        axisTick: { show: false },
+        axisLine: { lineStyle: { color: '#dce4dc' } },
+        axisLabel: { color: '#5f7067' },
+      },
+      yAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: axisLabel(spec?.kind) } },
+      series: [{
+        type: 'line' as const,
+        name: spec?.label ?? trend.metric,
+        symbolSize: 8,
+        connectNulls: false,
+        lineStyle: { width: 2, color: green },
+        itemStyle: { color: green },
+        areaStyle: { color: 'rgba(51, 115, 91, 0.08)' },
+        data: trend.periods.map(point => point.value),
+      }],
+    }
+  }, [trend, spec])
+
+  return <Chart option={option} label="多期趋势折线图" onProduct={() => undefined} />
+}
 export function CompositionChart({ rows, other, total: reportedTotal, metric, spec, onProduct }: {
   rows: Product[]
   /** Current-period value summed over the entities outside the top rows. */

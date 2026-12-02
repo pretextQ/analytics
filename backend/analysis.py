@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from fractions import Fraction
 from typing import Optional
 
@@ -246,6 +246,105 @@ def analyze(report: Report, rules_version: str = RULES_VERSION, template: Report
         "period_days": (report.current.end - report.current.start).days + 1,
         "primary_metric": primary,
         "timeseries": _timeseries(report, template),
+    }
+
+
+def period_totals(period: Period, template: ReportTemplate) -> dict:
+    """One period's totals with derived ratios, computed the way the dashboard does.
+
+    Multi-period trends must report the same numbers as the two-period view,
+    so both go through `_total` and `_row_metrics` rather than re-implementing
+    the aggregation.
+    """
+
+    return _row_metrics(_total(period, template), template)
+
+
+def consecutive_batches(batches: list[dict], end_id: str, count: int) -> tuple[list[dict], list[str]]:
+    """Pick the run of equally sized, adjacent periods ending at `end_id`.
+
+    Walks backwards from the chosen period and stops at the first gap: a
+    missing week or a change of period length would make the trend compare
+    unlike windows, so the series is truncated instead. Returns the selected
+    batches in chronological order plus a note when fewer than `count` were
+    available.
+    """
+
+    ordered = sorted(batches, key=lambda item: _as_date(item["start"]))
+    index = next((position for position, item in enumerate(ordered) if item["id"] == end_id), None)
+    if index is None:
+        raise ValueError("找不到所选报表批次。")
+    selected = [ordered[index]]
+    notes = []
+    cursor = index
+    while len(selected) < count and cursor > 0:
+        earlier, later = ordered[cursor - 1], ordered[cursor]
+        earlier_end = _as_date(earlier["end"])
+        later_start = _as_date(later["start"])
+        earlier_days = earlier_end - _as_date(earlier["start"])
+        later_days = _as_date(later["end"]) - later_start
+        if earlier_end + timedelta(days=1) != later_start:
+            notes.append(
+                f"{earlier['end']} 与 {later['start']} 之间不连续，趋势从 {later['start']} 开始。"
+            )
+            break
+        if earlier_days != later_days:
+            notes.append("两期长度不同，趋势在长度变化处截断。")
+            break
+        selected.append(earlier)
+        cursor -= 1
+    if len(selected) < count:
+        notes.append(f"报表库中只有 {len(selected)} 个连续周期，少于请求的 {count} 个。")
+    return list(reversed(selected)), notes
+
+
+def trend_series(
+    loaded: list[tuple[dict, Period]], template: ReportTemplate, metric: str, baseline: str,
+) -> dict:
+    """Per-period values with both a period-over-period and a baseline change.
+
+    `baseline="first"` compares every period against the earliest one in the
+    series, which is what a 12-week view usually wants; `baseline="previous"`
+    compares against the adjacent period.
+    """
+
+    points = []
+    first_value = None
+    previous_value = None
+    for meta, period in loaded:
+        totals = period_totals(period, template)
+        value = totals.get(metric)
+        if first_value is None and value is not None:
+            first_value = value
+        points.append({
+            "batch_id": meta["id"],
+            "start": period.start.isoformat(),
+            "end": period.end.isoformat(),
+            "filename": period.filename,
+            "row_count": meta["row_count"],
+            "totals": totals,
+            "value": value,
+            "change": _change(value, previous_value) if previous_value is not None else {
+                "absolute": None, "relative": None,
+            },
+            "baseline_change": _change(value, first_value) if first_value is not None else {
+                "absolute": None, "relative": None,
+            },
+        })
+        previous_value = value
+    values = [point["value"] for point in points if point["value"] is not None]
+    return {
+        "metric": metric,
+        "baseline": baseline,
+        "periods": points,
+        "summary": {
+            "count": len(points),
+            "first": points[0]["start"] if points else None,
+            "last": points[-1]["end"] if points else None,
+            "min": min(values) if values else None,
+            "max": max(values) if values else None,
+            "total": sum(values) if values else None,
+        },
     }
 
 

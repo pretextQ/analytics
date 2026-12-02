@@ -15,8 +15,8 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .analysis import (
-    _declines, analysis_summary, batch_compatibility, dashboard_view, default_config,
-    entity_rows, joined_series, primary_metric, query_entities,
+    _declines, analysis_summary, batch_compatibility, consecutive_batches, dashboard_view,
+    default_config, entity_rows, joined_series, primary_metric, query_entities, trend_series,
 )
 from .models import Period, Report
 from .reports import (
@@ -107,6 +107,16 @@ class BatchSavePayload(BaseModel):
     previous_batch: str = Field(min_length=1, max_length=64)
     name: str | None = Field(default=None, min_length=1, max_length=80)
     config: ChartConfig = Field(default_factory=ChartConfig)
+
+
+class TrendQuery(BaseModel):
+    """Multi-period trend over consecutive stored batches."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    end_batch: str = Field(min_length=1, max_length=64)
+    periods: Literal[4, 12] = 4
+    metric: str | None = Field(default=None, max_length=64)
+    baseline: Literal["previous", "first"] = "previous"
 
 
 class SavePayload(BaseModel):
@@ -273,6 +283,51 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
             raise _error(404, "预览已过期，请重新导入或载入模拟数据。")
         batch_id = storage.save_batch(report, payload.period)
         return storage.batch(batch_id) | {"id": batch_id}
+
+    @app.post("/api/batches/trend")
+    def batch_trend(query: TrendQuery) -> dict:
+        """Compare the last N consecutive periods ending at the chosen batch.
+
+        Periods are matched on the batch table alone, so a trend needs no
+        dashboard: the same stored reports that feed a two-period comparison
+        can be lined up over 4 or 12 weeks.
+        """
+
+        stored = storage.batch(query.end_batch)
+        if stored is None:
+            raise _error(404, "找不到所选报表批次。")
+        template = template_for(stored["template"])
+        metric = query.metric or primary_metric(template)
+        if metric not in template.metric_keys and metric not in {spec.key for spec in template.ratios}:
+            raise _error(422, "请选择该模板支持的指标。")
+        siblings = [
+            item for item in storage.batches()
+            if item["template"] == template.key
+            and item["site"] == stored["site"]
+            and item["currency"] == stored["currency"]
+        ]
+        try:
+            chosen, notes = consecutive_batches(siblings, query.end_batch, query.periods)
+        except ValueError as error:
+            raise _error(404, str(error)) from None
+        loaded = []
+        for item in chosen:
+            found = storage.batch_period(item["id"])
+            if found is None:
+                raise _error(404, "找不到所选报表批次。")
+            loaded.append(found)
+        series = trend_series(loaded, template, metric, query.baseline)
+        series.update({
+            "template": template.key,
+            "template_name": template.name,
+            "site": stored["site"],
+            "currency": stored["currency"],
+            "notes": notes,
+            "requested": query.periods,
+            "metrics": [self_labels(template, key) for key in template.metric_keys],
+            "ratios": [self_labels(template, spec.key) for spec in template.ratios],
+        })
+        return series
 
     @app.post("/api/dashboards/from-batches", status_code=201)
     def save_from_batches(payload: BatchSavePayload) -> dict:

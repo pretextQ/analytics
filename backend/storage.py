@@ -541,6 +541,20 @@ class DashboardStore:
             "fields": json.loads(header[9]), "period": period,
         }
 
+    def batch_period(self, batch_id: str) -> tuple[dict, Period] | None:
+        """Load one batch with its metadata, for building a trend series."""
+
+        with self._lock:
+            if not self.path.exists():
+                return None
+            with duckdb.connect(str(self.path)) as connection:
+                self._prepare(connection)
+                loaded = self._load_batch(connection, batch_id)
+        if loaded is None:
+            return None
+        period = loaded.pop("period")
+        return loaded, period
+
     def save_from_batches(
         self, current_id: str, previous_id: str, report: Report, name: str, config: dict,
     ) -> dict:

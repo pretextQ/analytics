@@ -115,6 +115,38 @@ export type Batch = {
   is_demo: boolean
   created_at: string
 }
+export type TrendPoint = {
+  batch_id: string
+  start: string
+  end: string
+  filename: string
+  row_count: number
+  totals: Metrics
+  value: number | null
+  change: Change
+  baseline_change: Change
+}
+export type Trend = {
+  template: string
+  template_name: string
+  site: string
+  currency: string
+  metric: string
+  baseline: 'previous' | 'first'
+  requested: number
+  notes: string[]
+  metrics: MetricSpec[]
+  ratios: MetricSpec[]
+  periods: TrendPoint[]
+  summary: {
+    count: number
+    first: string | null
+    last: string | null
+    min: number | null
+    max: number | null
+    total: number | null
+  }
+}
 export type LinkSummary = { id: string; dashboard_id: string; name: string; template: string }
 export type Joined = {
   left: Dashboard
@@ -227,6 +259,10 @@ export const api = {
       current_batch: current, previous_batch: previous, name: name.trim() || undefined,
     }),
   ),
+  trend: (endBatch: string, periods: 4 | 12, metric: string, baseline: 'previous' | 'first') =>
+    request<Trend>('/batches/trend', json('POST', {
+      end_batch: endBatch, periods, metric, baseline,
+    })),
   links: (id: string) => request<{ links: LinkSummary[] }>('/dashboards/' + encodeURIComponent(id) + '/links'),
   link: (id: string, other: string) => request<{ id: string }>(
     '/dashboards/' + encodeURIComponent(id) + '/links', json('POST', { dashboard_id: other }),

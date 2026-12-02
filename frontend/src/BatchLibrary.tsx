@@ -1,8 +1,26 @@
 import { useEffect, useId, useState } from 'react'
-import type { Batch, Dashboard, Preview } from './api'
+import type { Batch, Dashboard, MetricSpec, Preview, TemplateInfo, Trend } from './api'
 import { api } from './api'
+import { MultiPeriodChart } from './Charts'
 import { ErrorNotice } from './ImportFlow'
-import { periodText } from './format'
+import { changeText, changeTone, metricText, periodText } from './format'
+
+/** Metric list for one template, fetched once and cached for the trend picker. */
+const metricCache = new Map<string, MetricSpec[]>()
+let templatePromise: Promise<TemplateInfo[]> | undefined
+
+async function trendMetrics(template: string): Promise<MetricSpec[]> {
+  const cached = metricCache.get(template)
+  if (cached) return cached
+  templatePromise ??= api.templates().then(value => value.templates)
+  const found = (await templatePromise).find(item => item.key === template)
+  const metrics = found ? [...found.metrics] : []
+  metricCache.set(template, metrics)
+  return metrics
+}
+
+/** Fallback used until the metric list for the template has loaded. */
+const primaryTrendMetric = (template: string) => metricCache.get(template)?.[0]?.key ?? ''
 
 /** Group stored batches by template so only comparable periods are offered together. */
 function groupByTemplate(batches: Batch[]) {
@@ -99,6 +117,7 @@ export function BatchLibrary({ onOpen }: { onOpen: (report: Dashboard) => void }
                 onClick={() => void build()}>{busy ? '正在生成…' : '生成看板'}</button>
             </div>
           </section>
+          <TrendPanel batches={batches} />
           {groups.map(([template, list]) => <section className="card" key={template}>
             <h2>{list[0].template_name}</h2>
             <p>{list.length} 期 · {list[0].site} · {list[0].currency}</p>
@@ -117,6 +136,124 @@ export function BatchLibrary({ onOpen }: { onOpen: (report: Dashboard) => void }
           </section>)}
         </>}
   </>
+}
+
+
+/** Multi-period trend built from the stored batches of one template. */
+export function TrendPanel({ batches }: { batches: Batch[] }) {
+  const [end, setEnd] = useState('')
+  const [periods, setPeriods] = useState<4 | 12>(4)
+  const [metric, setMetric] = useState('')
+  const [baseline, setBaseline] = useState<'previous' | 'first'>('previous')
+  const [metrics, setMetrics] = useState<MetricSpec[]>([])
+  const [trend, setTrend] = useState<Trend>()
+  const [error, setError] = useState<Error>()
+  const [busy, setBusy] = useState(false)
+  const endId = useId()
+  const metricId = useId()
+  const baselineId = useId()
+
+  const chosen = batches.find(batch => batch.id === end)
+
+  useEffect(() => {
+    if (!chosen) { setMetrics([]); return }
+    let active = true
+    void trendMetrics(chosen.template).then(list => {
+      if (!active) return
+      setMetrics(list)
+      setMetric(current => list.some(item => item.key === current) ? current : (list[0]?.key ?? ''))
+    })
+    return () => { active = false }
+  }, [chosen])
+
+  async function load() {
+    if (!end || !metric) return
+    setBusy(true)
+    setError(undefined)
+    try {
+      setTrend(await api.trend(end, periods, metric, baseline))
+    } catch (problem) {
+      setTrend(undefined)
+      setError(problem instanceof Error ? problem : new Error('无法读取多期趋势。'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const spec = trend
+    ? [...trend.metrics, ...trend.ratios].find(item => item.key === trend.metric)
+    : undefined
+
+  return <section className="card">
+    <h2>多期趋势</h2>
+    <p>选一个周期作为结束点，向前取 4 期或 12 期连续报表；对周报就是 4 周或 12 周。遇到缺期或周期长度变化时会在该处截断，并说明截断原因。</p>
+    <div className="batch-grid">
+      <label htmlFor={endId}>结束周期
+        <select id={endId} value={end} onChange={event => {
+          setEnd(event.target.value)
+          setTrend(undefined)
+        }}>
+          <option value="">请选择报表</option>
+          {batches.map(batch => <option key={batch.id} value={batch.id}>
+            {batch.template_name} · {batch.start} 至 {batch.end}
+          </option>)}
+        </select>
+      </label>
+      <label htmlFor={metricId}>指标
+        <select id={metricId} value={metric} disabled={!chosen}
+          onChange={event => setMetric(event.target.value)}>
+          {metrics.map(item => <option key={item.key} value={item.key}>{item.label}</option>)}
+        </select>
+      </label>
+      <label htmlFor={baselineId}>对比基期
+        <select id={baselineId} value={baseline}
+          onChange={event => setBaseline(event.target.value === 'first' ? 'first' : 'previous')}>
+          <option value="previous">环比（上一个周期）</option>
+          <option value="first">对比最早一期</option>
+        </select>
+      </label>
+      <div className="trend-actions">
+        <div role="group" aria-label="周期数量">
+          {([4, 12] as const).map(count => <button key={count} type="button"
+            className={'button' + (periods === count ? ' primary' : '')}
+            aria-pressed={periods === count}
+            onClick={() => setPeriods(count)}>近 {count} 期</button>)}
+        </div>
+        <button className="button primary" disabled={busy || !end || !metric}
+          onClick={() => void load()}>{busy ? '正在读取…' : '查看趋势'}</button>
+      </div>
+    </div>
+    {error && <ErrorNotice error={error} />}
+    {trend && <>
+      {trend.notes.map(note => <p className="hint" key={note}>{note}</p>)}
+      <div className="trend-summary">
+        <span>{trend.summary.count} 个周期</span>
+        <span>{trend.summary.first} 至 {trend.summary.last}</span>
+        <span>最低 {metricText(spec, trend.summary.min)}</span>
+        <span>最高 {metricText(spec, trend.summary.max)}</span>
+      </div>
+      <MultiPeriodChart trend={trend} spec={spec} />
+      <div className="table-wrap">
+        <table>
+          <thead><tr>
+            <th scope="col">周期</th>
+            <th scope="col" className="number">{spec?.label ?? trend.metric}</th>
+            <th scope="col" className="number">环比</th>
+            <th scope="col" className="number">对比最早一期</th>
+            <th scope="col">来源文件</th>
+          </tr></thead>
+          <tbody>{trend.periods.map(point => <tr key={point.batch_id}>
+            <th scope="row">{point.start} 至 {point.end}</th>
+            <td className="number">{metricText(spec, point.value)}</td>
+            <td className={'number ' + changeTone(point.change)}>{changeText(spec, point.change)}</td>
+            <td className={'number ' + changeTone(point.baseline_change)}>
+              {changeText(spec, point.baseline_change)}</td>
+            <td>{point.filename}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+    </>}
+  </section>
 }
 
 /** Offer to store a previewed report in the library. */

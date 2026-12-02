@@ -36,6 +36,13 @@ export function relativeText(change: { relative: number | null }) {
 export const changeTone = (change: { absolute: number | null }) => (change.absolute ?? 0) < 0 ? 'down'
   : (change.absolute ?? 0) > 0 ? 'up' : 'neutral'
 
+/** A change as amount plus rate, e.g. "+$1,200.00 · +12.5%"; dashes when unavailable. */
+export function changeText(spec: MetricSpec | undefined, change: { absolute: number | null; relative: number | null }) {
+  if (change.absolute === null) return '—'
+  const amount = signedText(spec, change.absolute)
+  return change.relative === null ? amount : amount + ' · ' + relativeText(change)
+}
+
 /** Keep Chinese prose from running into an ASCII-ending label such as 子 ASIN. */
 export function inlineLabel(label: string) {
   return /[A-Za-z0-9]$/.test(label) ? label + ' ' : label

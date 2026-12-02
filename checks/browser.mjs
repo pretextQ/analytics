@@ -206,6 +206,24 @@ try {
   assert.ok(await page.getByText('$5,399.16').first().isVisible(),
     'a dashboard built from stored batches must match a direct import');
 
+  // Multi-period trend over the two stored weeks: only two exist, so the
+  // series must truncate and say why instead of inventing periods.
+  await page.getByRole('navigation').getByRole('link', { name: '报表库', exact: true }).click();
+  await page.getByRole('heading', { name: '多期趋势' }).waitFor();
+  const endPeriod = page.getByLabel('结束周期');
+  const newestWeek = await endPeriod.locator('option', { hasText: '2026-11-23' }).first().getAttribute('value');
+  await endPeriod.selectOption(newestWeek);
+  await page.getByRole('button', { name: '近 4 期' }).click();
+  await page.getByRole('button', { name: '查看趋势' }).click();
+  await page.locator('[data-chart-label="多期趋势折线图"]').locator('canvas').first().waitFor();
+  const summary = await page.locator('.trend-summary').innerText();
+  assert.match(summary, /2 个周期/, 'both stored weeks must appear in the trend');
+  assert.match(summary, /\$5,399\.16/, 'the newest period is the current sample total');
+  assert.match(summary, /\$6,451\.09/, 'the earlier period is the previous sample total');
+  assert.ok(await page.getByText(/只有 2 个连续周期/).isVisible(),
+    'a short series must explain why it stopped');
+  assert.equal(await page.locator('.trend-summary ~ .table-wrap tbody tr').count(), 2);
+
   await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
   await page.getByLabel('报表模板').selectOption({ label: '亚马逊美国站广告活动周报' });
   await page.getByRole('button', { name: /使用(?:示例|模拟)数据/ }).click();
