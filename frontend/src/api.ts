@@ -77,12 +77,15 @@ export type Joined = {
   join: {
     entities: string[]
     days: string[]
-    pairs: Record<string, { day: string; left: number | null; right: number | null }[]>
+    pairs: Record<string, { day: string; site?: string; left: number | null; right: number | null }[]>
     matched: number
     left_only: number
     right_only: number
     left_metric: string
     right_metric: string
+    left_site?: string
+    right_site?: string
+    site_mismatch?: boolean
     left_label: MetricSpec
     right_label: MetricSpec
   }

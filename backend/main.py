@@ -279,6 +279,16 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
             raise _error(422, f"{side}看板的模板没有可关联的指标。")
         return template
 
+    def _check_link_scope(left: dict, right: dict) -> None:
+        """Refuse a join whose sides cannot share a (site, entity, day) key."""
+
+        for label, key in (("站点", "site"), ("币种", "currency")):
+            if left[key] != right[key]:
+                raise _error(
+                    422,
+                    f"两张看板的{label}不一致（{left[key]} 与 {right[key]}），无法按日期关联。",
+                )
+
     @app.post("/api/dashboards/{dashboard_id}/links", status_code=201)
     def create_link(dashboard_id: str, payload: LinkPayload) -> dict:
         left = storage.get(dashboard_id)
@@ -289,6 +299,7 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
             raise _error(422, "不能关联同一张看板。")
         _link_template(left, "左侧")
         _link_template(right, "右侧")
+        _check_link_scope(left, right)
         link = storage.link(dashboard_id, payload.dashboard_id)
         if link is None:
             raise _error(404, "找不到要关联的看板。")
@@ -308,6 +319,7 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
             raise _error(404, "找不到要关联的看板。")
         left_template = _link_template(left, "左侧")
         right_template = _link_template(right, "右侧")
+        _check_link_scope(left, right)
         left_metric = left_template.linkable_metric
         right_metric = right_template.linkable_metric
         join = joined_series(
@@ -315,6 +327,8 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
             storage.period_rows(other_id, "current"),
             left_metric=left_metric,
             right_metric=right_metric,
+            left_site=left["site"],
+            right_site=right["site"],
         )
         join["left_label"] = self_labels(left_template, left_metric)
         join["right_label"] = self_labels(right_template, right_metric)

@@ -327,11 +327,12 @@ export function Linked({ joined, onBack, onUnlink }: {
       <h2>关联明细</h2>
       <div className="table-wrap">
         <table>
-          <thead><tr><th scope="col">{entityLabel}</th><th scope="col">日期</th>
+          <thead><tr><th scope="col">{entityLabel}</th><th scope="col">站点</th><th scope="col">日期</th>
             <th scope="col" className="number">{leftSpec.label}</th>
             <th scope="col" className="number">{rightSpec.label}</th></tr></thead>
           <tbody>{points.slice(page * pageSize, (page + 1) * pageSize).map(point => <tr key={point.day}>
             <th scope="row">{entity}</th>
+            <td>{point.site || join.left_site || left.site}</td>
             <td>{point.day}</td>
             <td className="number">{metricText(leftSpec, point.left)}</td>
             <td className="number">{metricText(rightSpec, point.right)}</td>

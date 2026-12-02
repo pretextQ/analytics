@@ -7,6 +7,12 @@ from fractions import Fraction
 from typing import Optional
 
 
+def inline_label(label: str) -> str:
+    """Keep Chinese prose from running into an ASCII-ending label such as 子 ASIN."""
+
+    return f"{label} " if label and label[-1].isascii() and label[-1].isalnum() else label
+
+
 @dataclass(frozen=True)
 class MetricSpec:
     """A metric imported directly from a source file."""

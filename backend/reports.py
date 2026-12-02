@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path, PureWindowsPath
 
-from .models import MetricSpec, Period, ProductRow, RatioSpec, Report
+from .models import MetricSpec, Period, ProductRow, RatioSpec, Report, inline_label
 
 MAX_FILE_BYTES = 12 * 1024 * 1024
 MAX_ROWS = 20_000
@@ -522,7 +522,7 @@ def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) ->
         elif duplicate_rows.at[row_number]:
             lookup = (key, day) if template.daily else key
             scope = f"{key} 在 {day} 与第 {first_rows[lookup]} 行重复" if template.daily else f"{key} 与第 {first_rows[lookup]} 行重复"
-            errors.append(issue(period, f"{scope}，请确认每{entity.label}每天只出现一次。", row=row_number, field=field_labels[entity.key]))
+            errors.append(issue(period, f"{scope}，请确认每{inline_label(entity.label)}每天只出现一次。", row=row_number, field=field_labels[entity.key]))
         if template.marketplace_field and getattr(record, template.marketplace_field, ""):
             if _header_key(getattr(record, template.marketplace_field)) not in template.markets():
                 errors.append(issue(period, "此模板只接受美国站报表。", row=row_number, field=field_labels[template.marketplace_field]))
@@ -595,7 +595,7 @@ def parse_report(
         raise ReportValidationError(errors)
 
     current, previous = periods["current"], periods["previous"]
-    entity_label = template.entity.label
+    entity_label = inline_label(template.entity.label)
     current_keys = {row.entity for row in current.rows}
     previous_keys = {row.entity for row in previous.rows}
     warnings = []

@@ -45,6 +45,29 @@ class AnalysisTests(TestCase):
         self.assertIsNone(actual["B"]["changes"]["sales_cents"]["relative"])
         self.assertIsNone(actual["C"]["changes"]["conversion"]["absolute"])
 
+    def test_first_observation_carries_the_actual_values(self):
+        """The opening sentence used to be a fixed phrase with no numbers."""
+
+        product = analyze(self.report())["declines"][0]
+        self.assertEqual(
+            product["observations"][0],
+            "本期销售额为 $85.00，上期为 $100.00，下降 15.00%。",
+        )
+        rising = Period(
+            self.current.start, self.current.end, "current.csv",
+            [row("A", "商品 A", 12000, 12, 90)],
+        )
+        product = analyze(self.report(rising))["products"][0]
+        self.assertEqual(
+            product["observations"],
+            ["本期销售额为 $120.00，上期为 $100.00，持平或上升。"],
+            "a rise must not be described as a decline",
+        )
+
+    def test_parent_is_null_when_no_template_column_supplies_it(self):
+        products = analyze(self.report())["products"]
+        self.assertTrue(all(product["parent_asin"] is None for product in products))
+
     def test_rules_distinguish_observations_and_items_to_check(self):
         product = analyze(self.report())["declines"][0]
         self.assertIn("访问会话较上期下滑至少 10%。", product["observations"])
@@ -132,11 +155,31 @@ class AnalysisTests(TestCase):
         self.assertEqual(result["entities"], ["A", "B", "C"])
         self.assertEqual(result["days"], [first.isoformat(), second.isoformat()])
         self.assertEqual(result["pairs"], {
-            "A": [{"day": first.isoformat(), "left": 0, "right": 4}],
-            "B": [{"day": second.isoformat(), "left": 7, "right": None}],
-            "C": [{"day": second.isoformat(), "left": None, "right": 9}],
+            "A": [{"day": first.isoformat(), "site": "", "left": 0, "right": 4}],
+            "B": [{"day": second.isoformat(), "site": "", "left": 7, "right": None}],
+            "C": [{"day": second.isoformat(), "site": "", "left": None, "right": 9}],
         })
         self.assertEqual((result["matched"], result["left_only"], result["right_only"]), (1, 1, 1))
+
+    def test_join_keeps_marketplaces_apart(self):
+        """The same ASIN on two sites is two series, not one shared point."""
+
+        from backend.analysis import joined_series
+
+        day = self.current.start
+        left = [ProductRow("B0SAME0001", "", "", {"sales": 100}, day)]
+        right = [ProductRow("B0SAME0001", "", "", {"stock": 7}, day)]
+        same = joined_series(left, right, left_metric="sales", right_metric="stock",
+                             left_site="US", right_site="US")
+        self.assertEqual(same["matched"], 1)
+        self.assertFalse(same["site_mismatch"])
+        self.assertEqual(same["pairs"]["B0SAME0001"][0]["site"], "US")
+
+        other = joined_series(left, right, left_metric="sales", right_metric="stock",
+                              left_site="US", right_site="CA")
+        self.assertTrue(other["site_mismatch"])
+        self.assertEqual(other["matched"], 0, "different sites must not share a key")
+        self.assertEqual((other["left_only"], other["right_only"]), (1, 1))
 
     def test_link_metric_must_be_a_declared_metric(self):
         broken = ReportTemplate(

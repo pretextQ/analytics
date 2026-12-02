@@ -417,6 +417,31 @@ class ReportApiTests(TestCase):
         self.assertEqual(self.client.get(f"/api/dashboards/{stock['id']}/links").json()["links"], [])
         self.assertEqual(self.client.delete(f"/api/links/{link['id']}").status_code, 404)
 
+    def test_link_rejects_a_site_mismatch(self):
+        """A join keyed by (site, entity, day) cannot span two marketplaces."""
+
+        import json
+        import duckdb
+
+        sales = self.save_demo("amazon-us-daily-v1", "每日销售")
+        stock = self.save_demo("amazon-us-inventory-v1", "每日库存")
+        with duckdb.connect(str(self.database)) as connection:
+            connection.execute("UPDATE dashboards SET site = 'CA' WHERE id = ?", [stock["id"]])
+        response = self.client.post(f"/api/dashboards/{sales['id']}/links", json={"dashboard_id": stock["id"]})
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertIn("站点不一致", response.json()["detail"]["message"])
+        joined = self.client.get(f"/api/dashboards/{sales['id']}/joined/{stock['id']}")
+        self.assertEqual(joined.status_code, 422, joined.text)
+
+    def test_joined_points_expose_their_site(self):
+        sales = self.save_demo("amazon-us-daily-v1", "每日销售")
+        stock = self.save_demo("amazon-us-inventory-v1", "每日库存")
+        self.client.post(f"/api/dashboards/{sales['id']}/links", json={"dashboard_id": stock["id"]})
+        join = self.client.get(f"/api/dashboards/{sales['id']}/joined/{stock['id']}").json()["join"]
+        self.assertEqual((join["left_site"], join["right_site"]), ("US", "US"))
+        self.assertFalse(join["site_mismatch"])
+        self.assertTrue(all(point["site"] == "US" for point in join["pairs"]["B0DEMO1001"]))
+
     def test_joined_view_rejects_period_granularity(self):
         daily = self.save_demo("amazon-us-daily-v1", "每日销售")
         weekly = self.save_demo("amazon-us-sales-traffic-v1", "周报")
@@ -562,7 +587,7 @@ class ReportApiTests(TestCase):
                          {"current": "2026-11-23", "previous": "2026-11-22"})
         self.assertEqual(items["B0TEST0002"]["snapshot_dates"],
                          {"current": "2026-11-29", "previous": None})
-        self.assertIn("本期有 1 个子 ASIN使用早于 2026-11-29 的快照。详见明细中的快照日期。",
+        self.assertIn("本期有 1 个子 ASIN 使用早于 2026-11-29 的快照。详见明细中的快照日期。",
                       preview["warnings"])
         saved = self.client.post("/api/dashboards", json={"preview_id": preview["preview_id"]})
         self.assertEqual(saved.status_code, 201, saved.text)
