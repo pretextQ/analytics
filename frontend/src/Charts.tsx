@@ -10,23 +10,25 @@ import { metricText, productName, signedText } from './format'
 
 use([BarChart, LineChart, PieChart, AriaComponent, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
 
-const green = '#33735b'
-const lightGreen = '#a7b683'
-const red = '#a34f46'
-const palette = [green, '#7aa288', '#aab97d', '#c8c996', '#738a75', '#c4a075', '#b3c5b8', '#d8dfd8']
-const textStyle = { fontFamily: 'Segoe UI, Microsoft YaHei UI, sans-serif', color: '#46594e' }
-const tooltip = { confine: true, renderMode: 'richText' as const, backgroundColor: '#172d25',
-  borderWidth: 0, textStyle: { color: '#fff', fontSize: 12 } }
+const green = '#1e40af'
+const lightGreen = '#93b4f5'
+const red = '#b91c1c'
+const accent = '#d97706'
+const palette = ['#1e40af', '#3b82f6', '#7c9ff0', '#a8bfee', '#94a3b8', '#64748b', '#c7d4ea', '#dbe3ef']
+const textStyle = { fontFamily: '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif', color: '#55647a' }
+const tooltip = { confine: true, renderMode: 'richText' as const, backgroundColor: '#101d3d',
+  borderWidth: 0, padding: [8, 11], textStyle: { color: '#eaf0fb', fontSize: 12, lineHeight: 18 } }
 const grid = { left: 8, right: 16, bottom: 8, top: 18, containLabel: true }
-const valueAxis = { type: 'value' as const, axisLabel: { color: '#5f7067' },
-  splitLine: { lineStyle: { color: '#e4ebe5' } } }
+const valueAxis = { type: 'value' as const, axisLabel: { color: '#78879e', fontSize: 11 },
+  splitLine: { lineStyle: { color: '#e9eef6' } } }
+const axisLine = { lineStyle: { color: '#d9e2ee' } }
 const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 })
 
 function categoryAxis(products: Product[]) {
   const labels = new Map(products.map(product => [product.entity, productName(product)]))
   return { type: 'category' as const, inverse: true, data: products.map(p => p.entity),
     axisLabel: { formatter: (entity: string) => labels.get(entity) ?? entity, width: 100, overflow: 'truncate' as const },
-    axisTick: { show: false }, axisLine: { lineStyle: { color: '#dce4dc' } } }
+    axisTick: { show: false }, axisLine }
 }
 
 /** Format a value-axis tick according to the metric kind. */
@@ -136,8 +138,8 @@ export function MultiPeriodChart({ trend, spec }: { trend: Trend; spec?: MetricS
         data: labels,
         boundaryGap: false,
         axisTick: { show: false },
-        axisLine: { lineStyle: { color: '#dce4dc' } },
-        axisLabel: { color: '#5f7067' },
+        axisLine,
+        axisLabel: { color: '#78879e', fontSize: 11 },
       },
       yAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: axisLabel(spec?.kind) } },
       series: [{
@@ -186,7 +188,9 @@ export function CompositionChart({ rows, other, total: reportedTotal, metric, sp
         } },
         series: [{
           type: 'pie', radius: ['48%', '74%'], center: ['30%', '50%'], data: values,
-          label: { show: false }, itemStyle: { borderColor: '#fff', borderWidth: 2 },
+          label: { show: false },
+          itemStyle: { borderColor: '#fff', borderWidth: 2 },
+          emphasis: { scale: true, scaleSize: 4 },
         }],
       },
       media: [{
@@ -244,18 +248,20 @@ export function DualAxisChart({ days, left, right, leftSpec, rightSpec, label }:
   label: string
 }) {
   const option = useMemo<EChartsOption>(() => ({
-    grid: { ...grid, bottom: 26, right: 56 },
-    legend: { bottom: 0, data: [leftSpec?.label ?? '左', rightSpec?.label ?? '右'] },
+    grid: { ...grid, top: 40, bottom: 30, right: 62, left: 10 },
+    legend: { bottom: 0, itemWidth: 16, itemHeight: 8, data: [leftSpec?.label ?? '左', rightSpec?.label ?? '右'] },
     tooltip: { ...tooltip, trigger: 'axis' },
     xAxis: { type: 'category', boundaryGap: false, data: days,
-      axisLabel: { color: '#5f7067', formatter: (value: string) => value.slice(5) },
-      axisTick: { show: false }, axisLine: { lineStyle: { color: '#dce4dc' } } },
+      axisLabel: { color: '#78879e', fontSize: 11, formatter: (value: string) => value.slice(5) },
+      axisTick: { show: false }, axisLine },
     yAxis: [
-      { type: 'value', name: leftSpec?.label, nameTextStyle: { color: '#5f7067', fontSize: 11 },
-        axisLabel: { color: '#5f7067', formatter: axisLabel(leftSpec?.kind) },
-        splitLine: { lineStyle: { color: '#e4ebe5' } } },
-      { type: 'value', name: rightSpec?.label, nameTextStyle: { color: '#8a7a5c', fontSize: 11 },
-        axisLabel: { color: '#8a7a5c', formatter: axisLabel(rightSpec?.kind) }, splitLine: { show: false } },
+      { type: 'value', name: leftSpec?.label, nameGap: 11,
+        nameTextStyle: { color: '#55647a', fontSize: 11, align: 'left' },
+        axisLabel: { color: '#78879e', fontSize: 11, formatter: axisLabel(leftSpec?.kind) },
+        splitLine: { lineStyle: { color: '#e9eef6' } } },
+      { type: 'value', name: rightSpec?.label, nameGap: 11,
+        nameTextStyle: { color: '#b07a1e', fontSize: 11, align: 'right' },
+        axisLabel: { color: '#b07a1e', fontSize: 11, formatter: axisLabel(rightSpec?.kind) }, splitLine: { show: false } },
     ],
     series: [
       { name: leftSpec?.label ?? '左', type: 'line', yAxisIndex: 0, smooth: false,
@@ -263,8 +269,8 @@ export function DualAxisChart({ days, left, right, leftSpec, rightSpec, label }:
         symbolSize: 5, lineStyle: { width: 2, color: green }, itemStyle: { color: green }, data: left },
       { name: rightSpec?.label ?? '右', type: 'line', yAxisIndex: 1, smooth: false,
         tooltip: { valueFormatter: metricValueFormatter(rightSpec) },
-        symbolSize: 5, lineStyle: { width: 2, color: '#c4a075', type: 'dashed' },
-        itemStyle: { color: '#c4a075' }, data: right },
+        symbolSize: 5, lineStyle: { width: 2, color: accent, type: 'dashed' },
+        itemStyle: { color: accent }, data: right },
     ],
   }), [days, left, right, leftSpec, rightSpec])
   return <Chart label={label} option={option} onProduct={() => {}} />
@@ -321,8 +327,8 @@ export function TrendChart({ current, previous, spec }: {
       legend: previousValues.size ? { bottom: 0 } : undefined,
       tooltip: { ...tooltip, trigger: 'axis', valueFormatter: metricValueFormatter(spec) },
       xAxis: { type: 'time', minInterval: dayMs,
-        axisLabel: { color: '#5f7067', formatter: '{MM}-{dd}' },
-        axisTick: { show: false }, axisLine: { lineStyle: { color: '#dce4dc' } } },
+        axisLabel: { color: '#78879e', fontSize: 11, formatter: '{MM}-{dd}' },
+        axisTick: { show: false }, axisLine },
       yAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: axisLabel(spec?.kind) } },
       series,
     }
