@@ -434,6 +434,12 @@ th.number { letter-spacing: .012em; }
 .split-heading { border-top: 1px solid var(--color-border); padding-top: 10px; margin-top: 12px; }
 
 /* ============================== library / import ============================== */
+/* One card per source, with a block per template inside it, so a library that
+   holds several report sources stays scannable. */
+.library-group { margin-top: 4px; padding-top: 12px; border-top: 1px solid var(--color-border); }
+.library-group:first-of-type { border-top: 0; }
+.library-group h3 { margin: 0; font-size: 13px; font-weight: 660; color: #22304a; }
+.library-group > p { margin-top: 2px; }
 .template-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .template-card strong { display: block; margin-top: 5px; font-size: 14.5px; }
 .template-card p { font-size: 12.5px; margin-top: 3px; }

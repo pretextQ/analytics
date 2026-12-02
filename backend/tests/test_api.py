@@ -476,6 +476,62 @@ class ReportApiTests(TestCase):
         )
         self.assertEqual(self.client.get("/api/dashboards/missing/links").status_code, 404)
 
+    def test_templates_are_grouped_by_category(self):
+        """Every template states its category, so the picker can group them.
+
+        A single deployment can hold reports from unrelated sources; without a
+        category they would all compete in one flat list.
+        """
+
+        templates = self.client.get("/api/templates").json()["templates"]
+        self.assertTrue(templates)
+        for item in templates:
+            self.assertTrue(item["category"], item["key"])
+            self.assertTrue(item["description"], item["key"])
+        categories = {item["category"] for item in templates}
+        self.assertGreaterEqual(len(categories), 2, "expected more than one report source")
+        amazon = [item for item in templates if item["category"] == "亚马逊美国站"]
+        self.assertEqual(len(amazon), 5)
+
+    def test_non_amazon_template_parses_and_keeps_its_own_rules(self):
+        """A template from another source must not inherit the Amazon rules."""
+
+        preview = self.client.post("/api/preview/demo?template=storefront-sku-daily-v1")
+        self.assertEqual(preview.status_code, 200, preview.text)
+        body = preview.json()
+        self.assertEqual(body["template_key"], "storefront-sku-daily-v1")
+        self.assertEqual(body["template_name"], "独立站 SKU 销售日报")
+        self.assertEqual(body["entity"]["label"], "SKU")
+        self.assertEqual(body["config"]["rules_version"], "storefront-v1")
+        self.assertEqual(body["entity"]["label"], "SKU")
+        # No conversion ratio is declared, so the decline narrative stays off
+        # instead of inventing one from unrelated metrics.
+        self.assertTrue(body["analysis"]["summary"]["declines"])
+        self.assertEqual(body["analysis"]["summary"]["declines"][0]["observations"], [])
+        saved = self.client.post(
+            "/api/dashboards",
+            json={"preview_id": body["preview_id"], "name": "独立站一周"},
+        )
+        self.assertEqual(saved.status_code, 201, saved.text)
+        stored = self.client.get(f"/api/dashboards/{saved.json()['id']}").json()
+        self.assertEqual(stored["config"]["rules_version"], "storefront-v1")
+        self.assertEqual(stored["site"], "US")
+
+    def test_unknown_marketplace_reports_the_template_requirement(self):
+        """A rejected marketplace names the template's own site and aliases.
+
+        The message used to say "this template only accepts Amazon US reports"
+        for every template, which is wrong as soon as a second source exists.
+        """
+
+        header = "(Child) ASIN,Marketplace,Sessions - Total,Units Ordered,Ordered Product Sales\n"
+        result = self.preview(header + "B0TEST0001,GB,2,1,3.50\n", header + "B0TEST0001,US,2,1,3.50\n")
+        self.assertEqual(result.status_code, 422, result.text)
+        error = result.json()["detail"]["errors"][0]
+        self.assertEqual(error["field"], "站点")
+        self.assertIn("此模板只接受 US 站报表", error["message"])
+        self.assertNotIn("亚马逊美国站", error["message"])
+
     def test_demo_is_explicit_and_has_expected_rows(self):
         response = self.client.post("/api/preview/demo")
         self.assertEqual(response.status_code, 200, response.text)

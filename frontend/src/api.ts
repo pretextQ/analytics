@@ -51,6 +51,7 @@ type Report = Omit<DashboardSummary, 'id' | 'created_at' | 'linkable'> & {
   metrics: MetricSpec[]
   entity: { key: string; label: string }
   template_name: string
+  category: string
   aggregation: 'sum' | 'last'
   analysis: {
     totals: Comparison
@@ -75,8 +76,24 @@ export type TemplateInfo = {
   name: string
   site: string
   currency: string
+  /** Group label used by the picker; one deployment can hold several sources. */
+  category: string
+  description: string
+  /** Whether the template ships sample files for the demo button. */
+  demo: boolean
   metrics: MetricSpec[]
   fields: { key: string; label: string; required: boolean; header: string }[]
+}
+
+/** Group templates by category, keeping the server's order inside each group. */
+export function groupTemplates(templates: TemplateInfo[]) {
+  const groups = new Map<string, TemplateInfo[]>()
+  for (const item of templates) {
+    const list = groups.get(item.category) ?? []
+    list.push(item)
+    groups.set(item.category, list)
+  }
+  return [...groups.entries()].map(([category, items]) => ({ category, items }))
 }
 
 export type EntityQuery = {
@@ -106,6 +123,8 @@ export type Batch = {
   id: string
   template: string
   template_name: string
+  /** Source group of the template, used to group the library list. */
+  category: string
   site: string
   currency: string
   start: string

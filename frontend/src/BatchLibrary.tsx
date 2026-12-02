@@ -33,6 +33,28 @@ function groupByTemplate(batches: Batch[]) {
   return [...groups.entries()]
 }
 
+/**
+ * Fold the template groups into their source category.
+ *
+ * Categories and their templates follow the order the server registered them
+ * in, not the order the batches happen to arrive in, so the library does not
+ * reshuffle itself whenever a new period is imported.
+ */
+function byCategory(groups: [string, Batch[]][], order: string[]) {
+  const rank = (key: string) => {
+    const index = order.indexOf(key)
+    return index === -1 ? order.length : index
+  }
+  const categories = new Map<string, [string, Batch[]][]>()
+  for (const group of [...groups].sort((a, b) => rank(a[0]) - rank(b[0]))) {
+    const category = group[1][0]?.category ?? '其他'
+    const list = categories.get(category) ?? []
+    list.push(group)
+    categories.set(category, list)
+  }
+  return [...categories.entries()].sort((a, b) => rank(a[1][0]?.[0] ?? '') - rank(b[1][0]?.[0] ?? ''))
+}
+
 function BatchPicker({ label, value, options, onChange, exclude }: {
   label: string
   value: string
@@ -70,6 +92,15 @@ export function BatchLibrary({ onOpen }: { onOpen: (report: Dashboard) => void }
   }, [reload])
 
   const groups = groupByTemplate(batches ?? [])
+  // Template registration order keeps the grouped library stable across imports.
+  const [templateOrder, setTemplateOrder] = useState<string[]>([])
+  useEffect(() => {
+    let active = true
+    api.templates().then(value => {
+      if (active) setTemplateOrder(value.templates.map(item => item.key))
+    }).catch(() => {})
+    return () => { active = false }
+  }, [])
   const chosen = batches?.find(batch => batch.id === current)
   const options = chosen ? (batches ?? []).filter(batch => batch.template === chosen.template) : []
 
@@ -118,8 +149,11 @@ export function BatchLibrary({ onOpen }: { onOpen: (report: Dashboard) => void }
             </div>
           </section>
           <TrendPanel batches={batches} />
-          {groups.map(([template, list]) => <section className="card" key={template}>
-            <h2>{list[0].template_name}</h2>
+          {byCategory(groups, templateOrder).map(([category, templateGroups]) => <section className="card" key={category}>
+            <h2>{category}</h2>
+            <p>{templateGroups.length} 个模板 · {templateGroups.reduce((sum, group) => sum + group[1].length, 0)} 期</p>
+            {templateGroups.map(([template, list]) => <div className="library-group" key={template}>
+            <h3>{list[0].template_name}</h3>
             <p>{list.length} 期 · {list[0].site} · {list[0].currency}</p>
             <div className="table-wrap">
               <table>
@@ -133,6 +167,7 @@ export function BatchLibrary({ onOpen }: { onOpen: (report: Dashboard) => void }
                 </tr>)}</tbody>
               </table>
             </div>
+            </div>)}
           </section>)}
         </>}
   </>

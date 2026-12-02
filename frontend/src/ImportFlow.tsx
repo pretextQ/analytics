@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from 'react'
 import type { DragEvent, FormEvent } from 'react'
 import { ApiError, api } from './api'
 import type { Dashboard, DatePeriod, PeriodKey, Preview, TemplateInfo } from './api'
+import { groupTemplates } from './api'
 import { SaveBatchAction } from './BatchLibrary'
 import { metricText, periodText } from './format'
 
@@ -154,11 +155,15 @@ export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) 
     <section className="card template-card">
       <div><h2>分析模板</h2>
         <strong>{active?.name ?? '分析模板'}</strong>
-        <p>{active ? '按' + (active.metrics[0]?.label ?? '指标') + '等 ' + active.metrics.length + ' 项指标分析' : '选择要导入的报表模板'}</p></div>
+        <p>{active?.description || (active
+          ? '按' + (active.metrics[0]?.label ?? '指标') + '等 ' + active.metrics.length + ' 项指标分析'
+          : '选择要导入的报表模板')}</p></div>
       <label className="template-picker" htmlFor={templateId}>报表模板
         <select id={templateId} value={template} disabled={busy || Boolean(preview)}
           onChange={event => setTemplate(event.target.value)}>
-          {templates.map(item => <option value={item.key} key={item.key}>{item.name}</option>)}
+          {groupTemplates(templates).map(group => <optgroup label={group.category} key={group.category}>
+            {group.items.map(item => <option value={item.key} key={item.key}>{item.name}</option>)}
+          </optgroup>)}
         </select>
       </label>
     </section>
@@ -207,8 +212,8 @@ export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) 
           <button type="button" className="button primary" disabled={busy}
             onClick={() => void perform(async () => onSave(await api.save(preview, name)))}>保存并生成看板</button>
         </> : <>
-          <button type="button" className="button" disabled={busy}
-            onClick={() => void perform(async () => show(await api.demo(template || undefined)))}>使用示例数据</button>
+          {active?.demo !== false && <button type="button" className="button" disabled={busy}
+            onClick={() => void perform(async () => show(await api.demo(template || undefined)))}>使用示例数据</button>}
           <button type="submit" className="button primary" disabled={busy}>预览报表</button>
         </>}
         {busy && <span role="status" className="busy-caption">正在处理…</span>}
@@ -219,8 +224,10 @@ export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) 
       <h2>导入检查</h2>
       <dl className="checks">
         <div><dt>日期范围</dt><dd>两期天数相同、日期不重叠，且本期晚于对照期。</dd></div>
-        <div><dt>商品层级</dt><dd>在 Amazon Business Reports 中选择按子商品查看，每期每个子 ASIN 只出现一次。</dd></div>
-        <div><dt>金额单位</dt><dd>使用亚马逊美国站的美元销售额，支持带美元符号和千位分隔符的金额。</dd></div>
+        <div><dt>每行唯一</dt><dd>同一实体在一期内只出现一次，按日模板则每天一次。含重复广告组的报表会先合并再汇总。</dd></div>
+        <div><dt>站点与币种</dt><dd>{active
+          ? '此模板只接受 ' + active.site + ' 站、' + active.currency + ' 币种的报表，金额可带货币符号和千位分隔符。'
+          : '所选模板决定站点与币种，两期必须一致。'}</dd></div>
       </dl>
     </section>
   </>

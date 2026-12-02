@@ -19,10 +19,15 @@ MONEY_PATTERN = re.compile(
     rf"(?:(US\$|USD|\$)\s*)?({INTEGER_PATTERN})(?:\.([0-9]{{1,2}}))?(?:\s*(USD))?",
     re.IGNORECASE,
 )
-US_MARKETPLACES = {"us", "usa", "amazon.com", "united states", "amazon us", "atvpdkikx0der", "美国", "美国站"}
-USD_CURRENCIES = {"usd", "$", "us$"}
-MARKETS = {"US": US_MARKETPLACES}
-CURRENCIES = {"USD": USD_CURRENCIES}
+# Accepted spellings for the marketplace and currency a template is declared
+# in. A template may name its own alias sets (see ReportTemplate.markets and
+# .currencies); these dictionaries only keep the shared defaults in one place.
+MARKETS: dict[str, set[str]] = {
+    "US": {"us", "usa", "amazon.com", "united states", "amazon us", "atvpdkikx0der", "美国", "美国站"},
+}
+CURRENCIES: dict[str, set[str]] = {
+    "USD": {"usd", "$", "us$"},
+}
 
 
 @dataclass(frozen=True)
@@ -66,6 +71,17 @@ class ReportTemplate:
     currency: str
     fields: tuple[Field, ...]
     metrics: tuple[MetricSpec, ...]
+    # Templates are grouped in the interface by this label, so one deployment
+    # can hold reports from several sources without them competing in one flat
+    # list. Keep it stable: stored dashboards are grouped by it.
+    category: str = "未分类"
+    # One line shown beside the template in the picker, so the choice is
+    # meaningful before a file is uploaded.
+    description: str = ""
+    # Version stamp for the analysis rules that apply to this template. It used
+    # to be one global constant, which claimed every report followed the
+    # Amazon rules. Empty means "inherit the analysis default".
+    rules_version: str = ""
     ratios: tuple[RatioSpec, ...] = ()
     diagnostics: Diagnostics | None = None
     entity: EntitySpec = EntitySpec("asin", "子 ASIN", r"[A-Z0-9]{10}")
@@ -83,6 +99,9 @@ class ReportTemplate:
     # summed into a single row. The advertised-product report has one row per
     # ad group, so the same ASIN appears several times per day.
     rollup_field: str = ""
+    # Sample CSV pair (current, previous) under samples/, used by "载入示例数据".
+    # Templates without sample files simply omit it.
+    demo: tuple[str, str] = ()
 
     @property
     def daily(self) -> bool:
@@ -94,10 +113,16 @@ class ReportTemplate:
         return self.link_metric or (self.diagnostics.primary if self.diagnostics else "")
 
     def markets(self) -> set[str]:
-        return MARKETS.get(self.site, set())
+        """Spellings accepted in the source's marketplace column.
+
+        Unknown marketplaces fall back to the literal code, so a new template is
+        usable without first editing a global table.
+        """
+
+        return MARKETS.get(self.site) or {self.site.lower()}
 
     def currencies(self) -> set[str]:
-        return CURRENCIES.get(self.currency, set())
+        return CURRENCIES.get(self.currency) or {self.currency.lower()}
 
     @property
     def metric_keys(self) -> tuple[str, ...]:
@@ -115,6 +140,10 @@ class ReportTemplate:
 AMAZON_US = ReportTemplate(
     key="amazon-us-sales-traffic-v1",
     name="亚马逊美国站商品周报",
+    category="亚马逊美国站",
+    description="按子 ASIN 汇总两期销售、流量与转化，适合周度复盘。",
+    rules_version="amazon-us-v1",
+    demo=("amazon-us-current.csv", "amazon-us-previous.csv"),
     site="US",
     currency="USD",
     marketplace_field="site",
@@ -142,6 +171,10 @@ AMAZON_US = ReportTemplate(
 AMAZON_ADS = ReportTemplate(
     key="amazon-ads-campaign-v1",
     name="亚马逊美国站广告活动周报",
+    category="亚马逊美国站",
+    description="按广告活动对比花费、归因销售额、ACOS 与点击转化。",
+    rules_version="amazon-us-v1",
+    demo=("amazon-ads-current.csv", "amazon-ads-previous.csv"),
     site="US",
     currency="USD",
     entity=EntitySpec("campaign", "广告活动", r"[^\x00-\x1f]{1,150}", uppercase=False),
@@ -176,6 +209,10 @@ AMAZON_ADS = ReportTemplate(
 AMAZON_DAILY = ReportTemplate(
     key="amazon-us-daily-v1",
     name="亚马逊美国站每日明细",
+    category="亚马逊美国站",
+    description="按子 ASIN 与日期记录销售和会话，支持两期按日对照。",
+    rules_version="amazon-us-v1",
+    demo=("amazon-daily-current.csv", "amazon-daily-previous.csv"),
     site="US",
     currency="USD",
     marketplace_field="site",
@@ -206,6 +243,10 @@ AMAZON_DAILY = ReportTemplate(
 AMAZON_ADS_PRODUCT = ReportTemplate(
     key="amazon-ads-product-v1",
     name="亚马逊美国站广告商品日报",
+    category="亚马逊美国站",
+    description="按广告 ASIN 与日期汇总投放数据，可与销售或库存看板联动。",
+    rules_version="amazon-us-v1",
+    demo=("amazon-ads-product-current.csv", "amazon-ads-product-previous.csv"),
     site="US",
     currency="USD",
     entity=EntitySpec("asin", "子 ASIN", r"[A-Z0-9]{10}"),
@@ -259,6 +300,10 @@ AMAZON_ADS_PRODUCT = ReportTemplate(
 AMAZON_INVENTORY = ReportTemplate(
     key="amazon-us-inventory-v1",
     name="亚马逊美国站每日库存",
+    category="亚马逊美国站",
+    description="按子 ASIN 与日期记录可售与在途库存，取期末快照汇总。",
+    rules_version="amazon-us-v1",
+    demo=("amazon-inventory-current.csv", "amazon-inventory-previous.csv"),
     site="US",
     currency="USD",
     entity=EntitySpec("asin", "子 ASIN", r"[A-Z0-9]{10}"),
@@ -285,12 +330,56 @@ AMAZON_INVENTORY = ReportTemplate(
     aggregation="last",
 )
 
+# A deliberately non-Amazon template: a different marketplace, currency,
+# entity and grain. It exists so the multi-source grouping is exercised by the
+# test suite instead of being claimed only in prose.
+STOREFRONT_SKU_DAILY = ReportTemplate(
+    key="storefront-sku-daily-v1",
+    name="独立站 SKU 销售日报",
+    category="独立站与自营渠道",
+    description="按 SKU 与日期汇总自营店铺的成交金额与销量，币种随报表。",
+    rules_version="storefront-v1",
+    demo=("storefront-current.csv", "storefront-previous.csv"),
+    site="US",
+    currency="USD",
+    entity=EntitySpec("sku", "SKU", r"[A-Za-z0-9_-]{1,40}", uppercase=False),
+    title_field="title",
+    parent_field="",
+    marketplace_field="site",
+    currency_field="currency",
+    date_field="date",
+    link_metric="sales_cents",
+    fields=(
+        Field("sku", "SKU", True, ("SKU", "Variant SKU", "商家编码", "商品编码")),
+        Field("date", "日期", True, ("Date", "Day", "日期")),
+        Field("sales_cents", "成交金额", True, ("Net Sales", "Gross Sales", "成交金额", "销售额")),
+        Field("units", "销量", True, ("Units", "Quantity", "销量", "件数")),
+        Field("orders", "订单数", True, ("Orders", "Order Count", "订单数", "订单量")),
+        Field("title", "商品名称", False, ("Title", "Product Title", "商品名称", "标题")),
+        Field("site", "站点", False, ("Marketplace", "Channel", "站点", "渠道")),
+        Field("currency", "币种", False, ("Currency", "币种", "货币")),
+    ),
+    metrics=(
+        MetricSpec("sales_cents", "成交金额", "money", "按 SKU 与日期汇总的成交金额，以美分保存。"),
+        MetricSpec("units", "销量", "count", "按 SKU 与日期汇总的售出件数。"),
+        MetricSpec("orders", "订单数", "count", "按 SKU 与日期汇总的订单笔数。"),
+    ),
+    # Every RatioSpec is rendered as a percentage, and this source has no share
+    # to report: an average order value is money per order, not a ratio. Without
+    # a conversion ratio the decline narrative has nothing to point at, so the
+    # template declares no diagnostics either, like the inventory template.
+    ratios=(),
+    diagnostics=None,
+)
+
+
 TEMPLATES: dict[str, ReportTemplate] = {
     AMAZON_US.key: AMAZON_US,
     AMAZON_ADS.key: AMAZON_ADS,
     AMAZON_DAILY.key: AMAZON_DAILY,
     AMAZON_INVENTORY.key: AMAZON_INVENTORY,
     AMAZON_ADS_PRODUCT.key: AMAZON_ADS_PRODUCT,
+    STOREFRONT_SKU_DAILY.key: STOREFRONT_SKU_DAILY,
 }
 
 
@@ -615,7 +704,11 @@ def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) ->
             errors.append(issue(period, f"{scope}，请确认每{inline_label(entity.label)}每天只出现一次。", row=row_number, field=field_labels[entity.key]))
         if template.marketplace_field and getattr(record, template.marketplace_field, ""):
             if _header_key(getattr(record, template.marketplace_field)) not in template.markets():
-                errors.append(issue(period, "此模板只接受美国站报表。", row=row_number, field=field_labels[template.marketplace_field]))
+                accepted = "、".join(sorted(template.markets())) or template.site
+                errors.append(issue(
+                    period, f"此模板只接受 {template.site} 站报表（可识别：{accepted}）。",
+                    row=row_number, field=field_labels[template.marketplace_field],
+                ))
         if template.currency_field and getattr(record, template.currency_field, ""):
             if _header_key(getattr(record, template.currency_field)) not in template.currencies():
                 errors.append(issue(period, f"两期报表都必须使用 {template.currency}。", row=row_number, field=field_labels[template.currency_field]))
@@ -665,7 +758,10 @@ def parse_report(
     currency = template.currency if currency is None else currency
     errors = []
     if site != template.site or currency != template.currency:
-        errors.append(issue("both", "此模板仅接受亚马逊美国站 USD 报表。", field="站点与币种"))
+        errors.append(issue(
+            "both", f"此模板只接受 {template.site} 站、{template.currency} 币种的报表。",
+            field="站点与币种",
+        ))
     for key, period_input in (("current", current_input), ("previous", previous_input)):
         if period_input.start > period_input.end:
             errors.append(issue(key, "结束日期须为开始日期当天或之后。", field="日期范围"))
@@ -719,22 +815,22 @@ def comparison_warnings(current: Period, previous: Period, template: ReportTempl
     return warnings
 
 
-DEMO_FILES = {
-    AMAZON_US.key: ("amazon-us-current.csv", "amazon-us-previous.csv"),
-    AMAZON_ADS.key: ("amazon-ads-current.csv", "amazon-ads-previous.csv"),
-    AMAZON_DAILY.key: ("amazon-daily-current.csv", "amazon-daily-previous.csv"),
-    AMAZON_INVENTORY.key: ("amazon-inventory-current.csv", "amazon-inventory-previous.csv"),
-    AMAZON_ADS_PRODUCT.key: ("amazon-ads-product-current.csv", "amazon-ads-product-previous.csv"),
-}
 DEMO_DATES = ((date(2026, 11, 23), date(2026, 11, 29)), (date(2026, 11, 16), date(2026, 11, 22)))
+
+
+class DemoUnavailableError(ValueError):
+    """Raised when a template ships no sample files to preview."""
+
+    def __init__(self, key: str):
+        super().__init__(f"模板 {key} 没有可用的示例数据，请上传自己的 CSV。")
+        self.key = key
 
 
 def demo_report(template: ReportTemplate = AMAZON_US) -> Report:
     directory = Path(__file__).resolve().parent.parent / "samples"
-    try:
-        current_name, previous_name = DEMO_FILES[template.key]
-    except KeyError:
-        raise UnknownTemplateError(template.key) from None
+    if not template.demo:
+        raise DemoUnavailableError(template.key)
+    current_name, previous_name = template.demo
     (current_start, current_end), (previous_start, previous_end) = DEMO_DATES
     return parse_report(
         PeriodInput(current_start, current_end, current_name, (directory / current_name).read_bytes()),

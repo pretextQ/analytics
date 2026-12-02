@@ -20,8 +20,9 @@ from .analysis import (
 )
 from .models import Period, Report
 from .reports import (
-    MAX_FILE_BYTES, TEMPLATES, PeriodInput, ReportTemplate, ReportValidationError,
-    UnknownTemplateError, comparison_warnings, demo_report, issue, parse_report, template_for,
+    MAX_FILE_BYTES, TEMPLATES, DemoUnavailableError, PeriodInput, ReportTemplate,
+    ReportValidationError, UnknownTemplateError, comparison_warnings, demo_report, issue,
+    parse_report, template_for,
 )
 from .export import comparison_csv, joined_csv
 from .storage import DashboardStore
@@ -174,6 +175,13 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
     async def report_error(_request: Request, error: ReportValidationError) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": {"message": str(error), "errors": error.errors}})
 
+    @app.exception_handler(DemoUnavailableError)
+    async def demo_unavailable(_request: Request, error: DemoUnavailableError) -> JSONResponse:
+        return JSONResponse(status_code=404, content={"detail": {
+            "message": str(error),
+            "errors": [issue("both", str(error), field="示例数据")],
+        }})
+
     @app.exception_handler(UnknownTemplateError)
     async def template_error(_request: Request, error: UnknownTemplateError) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": {
@@ -247,6 +255,8 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
         return {"templates": [
             {
                 "key": item.key, "name": item.name, "site": item.site, "currency": item.currency,
+                "category": item.category, "description": item.description,
+                "demo": bool(item.demo),
                 "metrics": [
                     {"key": spec.key, "label": spec.label, "kind": spec.kind, "ratio": False}
                     for spec in item.metrics

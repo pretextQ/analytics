@@ -225,7 +225,12 @@ export function App() {
     <div className="workspace">
       <div className="topbar">
         <div className="breadcrumb">
-          {page === 'product' && <><a href={url('dashboard', selectedId)}>分析看板</a><span aria-hidden="true">/</span></>}
+          {page === 'product' && <>
+            <a href={url('dashboard', selectedId)}>分析看板</a><span aria-hidden="true">/</span>
+          </>}
+          {/* The template's source category keeps multi-source navigation legible. */}
+          {(page === 'dashboard' || page === 'explore' || page === 'product') && selected?.category
+            && <><span>{selected.category}</span><span aria-hidden="true">/</span></>}
           <span>{pageLabels[page]}</span>
         </div>
         {page !== 'import' && selected?.is_demo && <span className="chip demo">示例数据</span>}

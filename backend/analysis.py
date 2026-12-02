@@ -7,6 +7,9 @@ from typing import Optional
 from .models import EMPTY_METRICS, Period, ProductRow, Report, inline_label
 from .reports import TEMPLATES, Diagnostics, ReportTemplate, template_for
 
+# Fallback stamped on reports whose template does not name its own rule set.
+# Each template normally carries its own version so a non-Amazon report is not
+# labelled with the Amazon rules.
 RULES_VERSION = "amazon-us-v1"
 DECLINE_THRESHOLD = Fraction(-1, 10)
 
@@ -93,12 +96,18 @@ def _comparison(current: ProductRow, previous: ProductRow, template: ReportTempl
     return {"current": now, "previous": before, "changes": changes}
 
 
+def rules_version_for(template: ReportTemplate) -> str:
+    """Rule-set stamp for one template, falling back to the analysis default."""
+
+    return template.rules_version or RULES_VERSION
+
+
 def default_config(template: ReportTemplate) -> dict:
     explore_metric = template.metrics[0].key if template.metrics else ""
     return {
         "explore_metric": explore_metric,
         "explore_chart": "bar",
-        "rules_version": RULES_VERSION,
+        "rules_version": rules_version_for(template),
         "metric_labels": template.labels,
         "metric_definitions": template.definitions,
         "explore_metrics": [spec.key for spec in template.metrics],
@@ -217,11 +226,11 @@ def _product(
     return product
 
 
-def analyze(report: Report, rules_version: str = RULES_VERSION, template: ReportTemplate | None = None) -> dict:
+def analyze(report: Report, rules_version: str = "", template: ReportTemplate | None = None) -> dict:
     # A dashboard saved under older rules is recomputed with the current rules
-    # rather than failing: RULES_VERSION exists to evolve the analysis, and a
-    # hard error here would turn every stored dashboard into a 500 after a bump.
-    # The caller reports the recalculation through config["rules_version"].
+    # rather than failing: the version exists to evolve the analysis, and a hard
+    # error here would turn every stored dashboard into a 500 after a bump. The
+    # caller reports the recalculation through config["rules_version"].
     _ = rules_version
     template = template if template is not None else template_for(report.template)
     current_by_entity: dict[str, list[ProductRow]] = {}
@@ -504,6 +513,7 @@ def dashboard_view(report: Report, name: str, config: dict, template: ReportTemp
         "config": config,
         "entity": {"key": template.entity.key, "label": template.entity.label},
         "template_name": template.name,
+        "category": template.category,
         "aggregation": template.aggregation,
         "metrics": [
             {"key": spec.key, "label": spec.label, "kind": spec.kind, "ratio": False}

@@ -490,6 +490,9 @@ class DashboardStore:
                 "filename": row[6], "row_count": row[7], "is_demo": row[8],
                 "created_at": row[9].isoformat(),
                 "template_name": TEMPLATES[row[1]].name if row[1] in TEMPLATES else row[1],
+                # Group label for the library view; a stored batch may outlive
+                # its template, so fall back to a neutral label.
+                "category": TEMPLATES[row[1]].category if row[1] in TEMPLATES else "其他",
             }
             for row in rows
         ]
