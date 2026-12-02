@@ -98,12 +98,12 @@ ratios=(RatioSpec("conversion", "单位会话销量比", "units", "sessions"), .
 ### 4.1 领域对象
 
 ```python
-ProductRow(asin, title, parent_asin, metrics: Mapping[str,int], day: date | None)
+ProductRow(entity, title, parent_asin, metrics: Mapping[str,int], day: date | None)
 Period(start, end, filename, rows: list[ProductRow])
 Report(template, site, currency, is_demo, current, previous, fields, warnings)
 ```
 
-`ProductRow.asin` 是**实体键**的名字沿袭，实际含义由模板的 `entity` 决定（可能是广告活动名）。字段名保留是为了兼容既有数据，代价是可读性——review 时应以 `template.entity.label` 为准。
+`ProductRow.entity` 存放模板声明的键值：商品模板中是子 ASIN，广告模板中是广告活动名。API 响应中的对应字段同样是 `entity`，界面上的显示名取 `template.entity.label`。
 
 `day` 为 `None` 表示整期汇总行。
 
@@ -154,7 +154,7 @@ Report(template, site, currency, is_demo, current, previous, fields, warnings)
 ## 6. 前端结构
 
 ```
-App.tsx          路由（#/page/id/asin）、看板加载、配置与关联的状态编排
+App.tsx          路由（#/page/id/entity）、看板加载、配置与关联的状态编排
 api.ts           全部类型定义 + fetch 封装 + ApiError
 format.ts        金额/百分比/计数格式化，按 MetricSpec.kind 分派
 ImportFlow.tsx   模板选择、双文件拖拽、字段确认
@@ -185,17 +185,21 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 
 - 只支持单一站点（US）与单一币种（USD）。`MARKETS`/`CURRENCIES` 是可扩展的表，但校验逻辑假定站点固定。
 - 关联只按 `(实体, 日期)` 匹配，未纳入站点维度，因此同站多市场对比无法区分。
-- 关联的指标对是固定的（销售 ↔ `available` 库存），未做成可配置。
-- 归因阈值 `DECLINE_THRESHOLD = -10%` 与文案均针对销售下滑，其他主指标复用同一套措辞。
-- `ProductRow.asin` 字段名与实体语义不完全一致（见 4.1）。
+- 归因的首个观察句仍以「本期{主指标}低于上期」为固定句式，流量与转化两句已按模板标签生成。
+- `parent_asin` 保留 Amazon 源列的命名，对没有该列的模板恒为空字符串。
 - 单文件 DuckDB，无并发写入控制，超出单用户场景未验证。
+
+**已解决的早期债务**
+
+- 关联的指标对已由模板的 `link_metric` 声明，不再硬编码 `available`。
+- 归因文案已按 `diagnostics` 与模板标签泛化。
+- `ProductRow` 与 API 的 `asin` 键已重命名为 `entity`，与实体语义一致。
 
 **推荐顺序**
 
-1. 把关联的指标对做成模板声明，而不是硬编码 `available`。
-2. 归因文案按 `diagnostics` 的主指标泛化，去掉「销售额」字样。
-3. 若需要多市场，把 `site` 纳入关联键并放宽 `MARKETS` 校验。
-4. 重命名 `ProductRow.asin` → `entity`（需要同步迁移脚本与前端类型）。
+1. 若需要多市场，把 `site` 纳入关联键并放宽 `MARKETS` 校验。
+2. 把归因的首个观察句也改为按 `presence`/`diagnostics` 生成。
+3. 关联视图按 `(实体, 日期, 站点)` 分组，支持同站多市场对比。
 
 ## 9. Review 关注点
 

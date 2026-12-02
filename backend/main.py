@@ -77,6 +77,16 @@ class SavePayload(BaseModel):
     config: ChartConfig = Field(default_factory=ChartConfig)
 
 
+def self_labels(template: ReportTemplate, key: str) -> dict:
+    """Return the display metadata for one metric of a template."""
+
+    for spec in (*template.metrics, *template.ratios):
+        if spec.key == key:
+            kind = "ratio" if spec in template.ratios else spec.kind
+            return {"key": spec.key, "label": spec.label, "kind": kind, "ratio": spec in template.ratios}
+    return {"key": key, "label": key, "kind": "count", "ratio": False}
+
+
 def _error(status: int, message: str) -> HTTPException:
     return HTTPException(status, detail={"message": message})
 
@@ -281,11 +291,20 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
         for label, view in (("左侧", left), ("右侧", right)):
             if not view["analysis"]["timeseries"]["available"]:
                 raise _error(422, f"{label}看板不是按日明细，无法按日期关联。")
+        left_template = template_for(left["template"])
+        right_template = template_for(right["template"])
+        left_metric = left_template.linkable_metric
+        right_metric = right_template.linkable_metric
+        if not left_metric or not right_metric:
+            raise _error(422, "该模板没有可关联的指标。")
         join = joined_series(
             storage.period_rows(dashboard_id, "current"),
             storage.period_rows(other_id, "current"),
-            primary=left["analysis"]["primary_metric"],
+            left_metric=left_metric,
+            right_metric=right_metric,
         )
+        join["left_label"] = self_labels(left_template, left_metric)
+        join["right_label"] = self_labels(right_template, right_metric)
         return {"left": left, "right": right, "join": join}
 
     @app.patch("/api/dashboards/{dashboard_id}")

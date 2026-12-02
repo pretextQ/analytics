@@ -12,15 +12,15 @@ const nav = [
 ] as const
 const pageLabels = { dashboard: '分析看板', import: '导入 CSV', explore: '数据探索', product: '商品详情', linked: '报表关联' }
 
-function url(page: Page, id?: string, asin?: string) {
-  return '#/' + [page, id, asin].filter(Boolean).map(value => encodeURIComponent(value!)).join('/')
+function url(page: Page, id?: string, entity?: string) {
+  return '#/' + [page, id, entity].filter(Boolean).map(value => encodeURIComponent(value!)).join('/')
 }
 
-function readRoute(): { page: Page; id?: string; asin?: string } {
-  const [page, id, asin] = window.location.hash.slice(2).split('/')
+function readRoute(): { page: Page; id?: string; entity?: string } {
+  const [page, id, entity] = window.location.hash.slice(2).split('/')
   if (page === 'import' || page === 'explore' || page === 'product' || page === 'dashboard' || page === 'linked') {
     try {
-      return { page, id: id && decodeURIComponent(id), asin: asin && decodeURIComponent(asin) }
+      return { page, id: id && decodeURIComponent(id), entity: entity && decodeURIComponent(entity) }
     } catch {
       return { page: 'dashboard' }
     }
@@ -82,13 +82,13 @@ export function App() {
   }, [selectedId, route.page])
 
   useEffect(() => {
-    if (route.page !== 'linked' || !selectedId || !route.asin) { setJoined(undefined); return }
+    if (route.page !== 'linked' || !selectedId || !route.entity) { setJoined(undefined); return }
     let active = true
-    api.joined(selectedId, route.asin)
+    api.joined(selectedId, route.entity)
       .then(value => { if (active) setJoined(value) })
       .catch(error => { if (active) setLinkError(asError(error)) })
     return () => { active = false }
-  }, [route.page, selectedId, route.asin])
+  }, [route.page, selectedId, route.entity])
 
   function onSave(value: Dashboard) {
     setReport(value)
@@ -154,11 +154,11 @@ export function App() {
     }
   }
 
-  const onProduct = (asin: string) => { window.location.hash = url('product', selectedId, asin) }
+  const onProduct = (entity: string) => { window.location.hash = url('product', selectedId, entity) }
   const dashboardLink = <a className="button" href={url('dashboard', selectedId)}>返回看板</a>
   const importLink = <a className="button" href={url('import')}>导入 CSV</a>
   const page = route.page
-  const product = selected?.analysis.products.find(item => item.asin === route.asin)
+  const product = selected?.analysis.products.find(item => item.entity === route.entity)
   const serviceError = selectedId ? reportError : listError
 
   return <div className="shell">
@@ -210,7 +210,7 @@ export function App() {
               {linkError && <ErrorNotice error={linkError} />}
               <section className="card">
                 <h2>关联其他看板</h2>
-                <p>按{selected.entity.label}与日期把两份每日明细关联，查看销售与库存的联动趋势。</p>
+                <p>按{selected.entity.label}与日期把两份每日明细关联，查看不同指标之间的联动趋势。</p>
                 {links && links.length > 0 ? <ul className="loss-list">
                   {links.map(item => <li key={item.id}>
                     <button className="text-link" onClick={() => void openJoined(item.dashboard_id)}>{item.name}</button>

@@ -128,7 +128,7 @@ try {
   assert.equal(boards[0].name, '示例周报验收', 'custom dashboard name was not persisted');
   await page.getByRole('table').getByRole('button', { name: '桌面理线夹', exact: true }).click();
   await page.getByRole('heading', { name: /两期指标对比/ }).waitFor();
-  await page.getByText(/至少一期商品会话数为 0/).waitFor();
+  await page.getByText(/至少一期访问会话为 0/).waitFor();
   await page.getByRole('navigation').getByRole('link', { name: '分析看板', exact: true }).click();
   await page.getByRole('heading', { name: '示例周报验收', exact: true }).waitFor();
   const renameField = page.getByLabel('看板名称').last();
@@ -191,8 +191,8 @@ try {
   const linkButton = page.getByRole('button', { name: /^关联「亚马逊美国站每日明细/ });
   await linkButton.click();
   await page.getByRole('heading', { name: /报表关联|·/ }).first().waitFor();
-  await page.getByText(/销售与库存联动/).waitFor();
-  await page.locator('[data-chart-label$="的销售与库存联动折线图"]').first().waitFor();
+  await page.getByText(/与销售额联动/).waitFor();
+  await page.locator('[data-chart-label$="联动折线图"]').first().waitFor();
   await page.getByText(/共 21 个匹配点/).waitFor();
 
   const usBoard = boards[0].id;

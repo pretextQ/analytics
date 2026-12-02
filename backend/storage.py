@@ -256,7 +256,7 @@ class DashboardStore:
                             """,
                             [
                                 dashboard_id, key,
-                                [row.asin for row in period.rows],
+                                [row.entity for row in period.rows],
                                 [row.day or date.min for row in period.rows],
                                 [row.title for row in period.rows], [row.parent_asin for row in period.rows],
                             ],
@@ -265,7 +265,7 @@ class DashboardStore:
                         for row in period.rows:
                             for metric, value in row.metrics.items():
                                 metric_keys.append(metric)
-                                entities.append(row.asin)
+                                entities.append(row.entity)
                                 days.append(row.day or date.min)
                                 values.append(value)
                         if metric_keys:

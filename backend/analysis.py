@@ -68,60 +68,74 @@ def _diagnostics(
     current: ProductRow, previous: ProductRow, presence: str, changes: dict,
     template: ReportTemplate, rules: Diagnostics,
 ) -> tuple[list[str], list[str]]:
+    labels = template.labels
+    entity_label = template.entity.label
+    primary = labels.get(rules.primary, rules.primary)
+    traffic = labels.get(rules.traffic, rules.traffic)
+    conversion = labels.get(rules.conversion, rules.conversion)
+
     if presence == "previous_only":
-        return ["该商品仅出现在上期文件，本期加总按 0 处理。"], ["核查本期导出是否完整，以及商品是否在售或缺货。"]
+        return (
+            [f"该{entity_label}仅出现在上期文件，本期加总按 0 处理。"],
+            [f"核查本期导出是否完整，以及该{entity_label}是否仍在售或缺货。"],
+        )
     if presence == "current_only":
-        return ["该商品仅出现在本期文件，上期加总按 0 处理。"], ["核查上期导出范围或商品首次上架日期。"]
+        return (
+            [f"该{entity_label}仅出现在本期文件，上期加总按 0 处理。"],
+            ["核查上期导出范围或该实体的首次上架日期。"],
+        )
 
     observations, suggestions = [], []
-    sessions_metric = rules.traffic
-    if not previous.metrics.get(sessions_metric, 0) or not current.metrics.get(sessions_metric, 0):
-        observations.append("至少一期商品会话数为 0，无法比较两期单位会话销量比。")
+    if not previous.metrics.get(rules.traffic, 0) or not current.metrics.get(rules.traffic, 0):
+        observations.append(f"至少一期{traffic}为 0，无法比较两期的{conversion}。")
     if changes[rules.primary]["absolute"] >= 0:
-        return observations or ["本期销售额持平或上升。"], suggestions
+        return observations or [f"本期{primary}持平或上升。"], suggestions
 
-    observations.append("本期订购商品销售额低于上期。")
-    sessions_change = _relative(
-        current.metrics.get(sessions_metric, 0), previous.metrics.get(sessions_metric, 0)
+    observations.append(f"本期{primary}低于上期。")
+    traffic_change = _relative(
+        current.metrics.get(rules.traffic, 0), previous.metrics.get(rules.traffic, 0)
     )
     conversion_change = _relative(
-        _conversion(
-            current.metrics.get("units", 0), current.metrics.get(sessions_metric, 0),
-        ),
-        _conversion(
-            previous.metrics.get("units", 0), previous.metrics.get(sessions_metric, 0),
-        ),
+        _ratio(current.metrics, template, rules.conversion),
+        _ratio(previous.metrics, template, rules.conversion),
     )
-    if sessions_change is not None and sessions_change <= DECLINE_THRESHOLD:
-        observations.append("商品会话数较上期下滑至少 10%。")
-        suggestions.append("核查自然曝光、广告投放、搜索排名和库存可售状态。")
+    if traffic_change is not None and traffic_change <= DECLINE_THRESHOLD:
+        observations.append(f"{traffic}较上期下滑至少 10%。")
+        suggestions.append(f"核查与{traffic}相关的曝光、投放、排名和库存可售状态。")
     if conversion_change is not None and conversion_change <= DECLINE_THRESHOLD:
-        observations.append("单位会话销量比较上期下滑至少 10%。")
+        observations.append(f"{conversion}较上期下滑至少 10%。")
         suggestions.append("核查价格、促销、购物车占有率和详情页近期变化。")
     numerator, denominator = rules.unit_price_numerator, rules.unit_price_denominator
     if current.metrics.get(denominator, 0) and previous.metrics.get(denominator, 0):
-        unit_sales_change = _relative(
+        unit_change = _relative(
             Fraction(current.metrics.get(numerator, 0), current.metrics.get(denominator, 0)),
             Fraction(previous.metrics.get(numerator, 0), previous.metrics.get(denominator, 0)),
         )
-        if unit_sales_change is not None and unit_sales_change <= DECLINE_THRESHOLD:
-            observations.append("每件订购商品的平均销售额较上期下滑至少 10%。")
+        if unit_change is not None and unit_change <= DECLINE_THRESHOLD:
+            observations.append(f"每{labels.get(denominator, denominator)}的{primary}较上期下滑至少 10%。")
             suggestions.append("核查定价和折扣变化。")
     if not suggestions:
         suggestions.append("核查日期范围、运营记录与每日数据，定位下滑发生的时间。")
     return observations, suggestions
 
 
+def _ratio(values, template: ReportTemplate, key: str) -> Optional[Fraction]:
+    for spec in template.ratios:
+        if spec.key == key:
+            return spec.compute(values)
+    return None
+
+
 def _product(
-    asin: str, current_by_asin: dict, previous_by_asin: dict, template: ReportTemplate,
+    entity: str, current_by_entity: dict, previous_by_entity: dict, template: ReportTemplate,
 ) -> dict:
-    current = current_by_asin.get(asin, None)
-    previous = previous_by_asin.get(asin, None)
+    current = current_by_entity.get(entity, None)
+    previous = previous_by_entity.get(entity, None)
     presence = "both"
     if current is None:
-        presence, current = "previous_only", ProductRow(asin, "", "", EMPTY_METRICS)
+        presence, current = "previous_only", ProductRow(entity, "", "", EMPTY_METRICS)
     elif previous is None:
-        presence, previous = "current_only", ProductRow(asin, "", "", EMPTY_METRICS)
+        presence, previous = "current_only", ProductRow(entity, "", "", EMPTY_METRICS)
     comparison = _comparison(current, previous, template)
     rules = template.diagnostics
     if rules is None:
@@ -129,8 +143,8 @@ def _product(
     else:
         observations, suggestions = _diagnostics(current, previous, presence, comparison["changes"], template, rules)
     return {
-        "asin": asin,
-        "title": current.title or previous.title or asin,
+        "entity": entity,
+        "title": current.title or previous.title or entity,
         "parent_asin": current.parent_asin or previous.parent_asin,
         "presence": presence,
         "observations": observations,
@@ -143,17 +157,17 @@ def analyze(report: Report, rules_version: str = RULES_VERSION, template: Report
     if rules_version != RULES_VERSION:
         raise ValueError(f"Unsupported analysis rules version: {rules_version}")
     template = template if template is not None else template_for(report.template)
-    current_by_asin = {row.asin: row for row in report.current.rows}
-    previous_by_asin = {row.asin: row for row in report.previous.rows}
+    current_by_entity = {row.entity: row for row in report.current.rows}
+    previous_by_entity = {row.entity: row for row in report.previous.rows}
     products = [
-        _product(asin, current_by_asin, previous_by_asin, template)
-        for asin in current_by_asin.keys() | previous_by_asin.keys()
+        _product(entity, current_by_entity, previous_by_entity, template)
+        for entity in current_by_entity.keys() | previous_by_entity.keys()
     ]
     primary = template.diagnostics.primary if template.diagnostics else (template.metrics[0].key if template.metrics else "sales_cents")
-    products.sort(key=lambda row: (-row["current"].get(primary, 0), row["asin"]))
+    products.sort(key=lambda row: (-row["current"].get(primary, 0), row["entity"]))
     declines = sorted(
         (row for row in products if row["changes"].get(primary, {}).get("absolute", 0) < 0),
-        key=lambda row: (row["changes"][primary]["absolute"], row["asin"]),
+        key=lambda row: (row["changes"][primary]["absolute"], row["entity"]),
     )
     return {
         "totals": _comparison(_total(report.current, template), _total(report.previous, template), template),
@@ -194,41 +208,44 @@ def _timeseries(report: Report, template: ReportTemplate) -> dict:
 
 
 def joined_series(
-    sales_rows, inventory_rows, *, entity: str = "asin", primary: str = "sales_cents",
+    left_rows, right_rows, *, left_metric: str, right_metric: str,
 ) -> dict:
-    """Join two daily row sets by (entity, day) and expose paired series.
+    """Join two daily row sets by (entity, day) over caller-chosen metrics.
 
-    Both sides are keyed by the same entity and must share the same day
-    axis; days present on one side only are reported rather than zeroed,
-    because a missing inventory snapshot is not an empty shelf.
+    Both sides are keyed by the same entity and share the day axis. Days
+    present on one side only are counted rather than zero-filled, because
+    a missing snapshot is not a zero reading.
     """
 
     def index(rows):
-        return {(row.asin, row.day): row.metrics for row in rows if row.day is not None}
+        return {(row.entity, row.day): row.metrics for row in rows if row.day is not None}
 
-    left, right = index(sales_rows), index(inventory_rows)
+    left, right = index(left_rows), index(right_rows)
     days = sorted({day for _, day in left} | {day for _, day in right})
-    entities = sorted({asin for asin, _ in left} | {asin for asin, _ in right})
+    entities = sorted({entity for entity, _ in left} | {entity for entity, _ in right})
     pairs = {
-        asin: [
+        entity: [
             {
                 "day": day.isoformat(),
-                "sales": left.get((asin, day), {}).get(primary),
-                "inventory": right.get((asin, day), {}).get("available"),
+                "left": left.get((entity, day), {}).get(left_metric),
+                "right": right.get((entity, day), {}).get(right_metric),
             }
             for day in days
         ]
-        for asin in entities
+        for entity in entities
     }
-    matched = sum(1 for asin in entities for day in days if (asin, day) in left and (asin, day) in right)
     return {
         "entities": entities,
         "days": [day.isoformat() for day in days],
         "pairs": pairs,
-        "matched": matched,
-        "sales_only": sum(1 for asin in entities for day in days if (asin, day) in left and (asin, day) not in right),
-        "inventory_only": sum(1 for asin in entities for day in days if (asin, day) not in left and (asin, day) in right),
-        "primary": primary,
+        "matched": sum(1 for entity in entities for day in days
+                       if (entity, day) in left and (entity, day) in right),
+        "left_only": sum(1 for entity in entities for day in days
+                         if (entity, day) in left and (entity, day) not in right),
+        "right_only": sum(1 for entity in entities for day in days
+                          if (entity, day) not in left and (entity, day) in right),
+        "left_metric": left_metric,
+        "right_metric": right_metric,
     }
 
 

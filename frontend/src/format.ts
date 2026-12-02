@@ -6,7 +6,7 @@ const percentPoints = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 
 
 export const periodText = ({ start, end }: { start: string; end: string }) => start + ' 至 ' + end
 export const ratioText = (value: number) => percent.format(value)
-export const productName = (product: Product) => product.title || product.asin
+export const productName = (product: Product) => product.title || product.entity
 
 export function metricText(spec: MetricSpec | undefined, value: number | null) {
   if (value === null || value === undefined) return '—'

@@ -121,7 +121,7 @@ class ReportApiTests(TestCase):
         self.assertEqual(body["analysis"]["totals"]["current"]["sales_cents"], 5000)
         self.assertEqual(body["analysis"]["totals"]["previous"]["sales_cents"], 8000)
         self.assertAlmostEqual(body["analysis"]["totals"]["current"]["conversion"], 4 / 50)
-        self.assertEqual([product["asin"] for product in body["analysis"]["products"]], ["B0LEGACY01"])
+        self.assertEqual([product["entity"] for product in body["analysis"]["products"]], ["B0LEGACY01"])
 
         with duckdb.connect(str(legacy)) as connection:
             tables = {item[0] for item in connection.execute(
@@ -227,7 +227,7 @@ class ReportApiTests(TestCase):
         )
         self.assertTrue(ads["metrics"][-1]["ratio"])
         self.assertEqual(ads["config"]["explore_metric"], "spend_cents")
-        campaign = ads["analysis"]["products"][0]["asin"]
+        campaign = ads["analysis"]["products"][0]["entity"]
         self.assertTrue(campaign.startswith("SP") or campaign.startswith("SB") or campaign.startswith("SD"))
 
         saved = self.client.post("/api/dashboards", json={
@@ -342,12 +342,16 @@ class ReportApiTests(TestCase):
         self.assertEqual(data["entities"], ["B0DEMO1001", "B0DEMO1002", "B0DEMO1003"])
         self.assertEqual(len(data["days"]), 7)
         self.assertEqual(data["matched"], 21)
-        self.assertEqual(data["sales_only"], 0)
-        self.assertEqual(data["inventory_only"], 0)
+        self.assertEqual(data["left_only"], 0)
+        self.assertEqual(data["right_only"], 0)
+        self.assertEqual(data["left_metric"], "sales_cents")
+        self.assertEqual(data["right_metric"], "available")
+        self.assertEqual(data["left_label"]["label"], "销售额")
+        self.assertEqual(data["right_label"]["label"], "可售库存")
         first = data["pairs"]["B0DEMO1001"][0]
         self.assertEqual(first["day"], "2026-11-23")
-        self.assertEqual(first["sales"], 19437)
-        self.assertEqual(first["inventory"], 820)
+        self.assertEqual(first["left"], 19437)
+        self.assertEqual(first["right"], 820)
 
         listed = self.client.get(f"/api/dashboards/{stock['id']}/links").json()["links"]
         self.assertEqual([item["dashboard_id"] for item in listed], [sales["id"]])

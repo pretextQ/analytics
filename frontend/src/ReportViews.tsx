@@ -4,7 +4,7 @@ import type { ChartConfig, Comparison, Dashboard, DashboardConfig, Joined, Metri
 import { ChangeChart, CompareChart, CompositionChart, DualAxisChart, TrendChart } from './Charts'
 import { changeTone, metricText, periodText, presenceText, productName, ratioText, relativeText, signedText, specOf } from './format'
 
-type ReportProps = { report: Dashboard; onProduct: (asin: string) => void }
+type ReportProps = { report: Dashboard; onProduct: (entity: string) => void }
 
 export function ReportPills({ report }: { report: Dashboard }) {
   return <div className="report-pills">
@@ -46,10 +46,10 @@ function ProductTable({ products, onProduct, specs }: { products: Product[]; onP
         <th scope="col" className="number">{primary?.label}变化</th>
         {secondary.map(spec => <th scope="col" className="number" key={spec.key}>本期{spec.label}</th>)}
       </tr></thead>
-      <tbody>{products.map(product => <tr key={product.asin}>
+      <tbody>{products.map(product => <tr key={product.entity}>
         <th scope="row">
-          <button className="text-link product-link" onClick={() => onProduct(product.asin)}>{productName(product)}</button>
-          <small>{product.asin}</small>
+          <button className="text-link product-link" onClick={() => onProduct(product.entity)}>{productName(product)}</button>
+          <small>{product.entity}</small>
         </th>
         <td><span className={'chip ' + (product.presence === 'both' ? '' : 'subtle-warn')}>{presenceText[product.presence]}</span></td>
         <td className="number">{primary && metricText(primary, product.previous[primary.key])}</td>
@@ -76,9 +76,9 @@ function ExploreTable({ products, metric, onProduct, spec }: {
       <thead><tr><th scope="col">商品</th><th scope="col">周期覆盖</th><th scope="col" className="number">对照期</th>
         <th scope="col" className="number">本期</th><th scope="col" className="number">变化量</th>
         <th scope="col" className="number">变化率</th></tr></thead>
-      <tbody>{ordered.map(product => <tr key={product.asin}>
-        <th scope="row"><button className="text-link product-link" onClick={() => onProduct(product.asin)}>{productName(product)}</button>
-          <small>{product.asin}</small></th>
+      <tbody>{ordered.map(product => <tr key={product.entity}>
+        <th scope="row"><button className="text-link product-link" onClick={() => onProduct(product.entity)}>{productName(product)}</button>
+          <small>{product.entity}</small></th>
         <td>{presenceText[product.presence]}</td>
         <td className="number">{metricText(spec, product.previous[key])}</td>
         <td className="number">{metricText(spec, product.current[key])}</td>
@@ -107,8 +107,8 @@ function Findings({ declines, onProduct, spec }: {
         ? '前 ' + largest.length + ' 件商品贡献了 ' + ratioText(largestLoss / totalLoss) + ' 的下滑'
         : '本期没有' + (spec?.label ?? '指标') + '下滑的商品'}</h2>
       {lead && <><p>{spec?.label}下降商品合计减少 {metricText(spec, totalLoss)}。</p>
-        <ul className="loss-list">{largest.map(product => <li key={product.asin}>
-          <button className="text-link" onClick={() => onProduct(product.asin)}>{productName(product)}</button>
+        <ul className="loss-list">{largest.map(product => <li key={product.entity}>
+          <button className="text-link" onClick={() => onProduct(product.entity)}>{productName(product)}</button>
           <b className="down">{signedText(spec, product.changes[spec!.key].absolute)}</b>
         </li>)}</ul></>}
     </section>
@@ -118,7 +118,7 @@ function Findings({ declines, onProduct, spec }: {
       {lead && <>
         <p><b>可观察变化</b>　{lead.observations[0] || productName(lead) + ' 的销售额下降。'}</p>
         {lead.suggestions[0] && <p><b>待核查原因</b>　{lead.suggestions[0]}</p>}
-        <button className="text-link" onClick={() => onProduct(lead.asin)}>查看商品 →</button>
+        <button className="text-link" onClick={() => onProduct(lead.entity)}>查看商品 →</button>
       </>}
     </section>
   </div>
@@ -188,7 +188,7 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
 export function ProductDetail({ report, product, backLink }: { report: Dashboard; product: Product; backLink: ReactNode }) {
   return <>
     <header className="page-title">
-      <div><h1>{productName(product)}</h1><p>{report.entity.label} {product.asin}
+      <div><h1>{productName(product)}</h1><p>{report.entity.label} {product.entity}
         {product.parent_asin && <> · 上级 {product.parent_asin}</>}
         {' · ' + presenceText[product.presence]}</p></div>
       {backLink}
@@ -241,50 +241,51 @@ export function Linked({ joined, onBack, onUnlink }: {
   onUnlink: () => void
 }) {
   const { left, right, join } = joined
-  const salesSpec = specOf(left.metrics, join.primary)
-  const inventorySpec = right.metrics.find(spec => spec.key === 'available')
+  const leftSpec = join.left_label
+  const rightSpec = join.right_label
+  const entityLabel = left.entity.label
   return <>
     <header className="page-title">
       <div><h1>{left.name} · {right.name}</h1>
-        <p>按子 ASIN 与日期关联两份每日明细，共 {join.matched} 个匹配点。</p></div>
+        <p>按{entityLabel}与日期关联两份每日明细，共 {join.matched} 个匹配点。</p></div>
       {onBack}
     </header>
     <div className="report-pills">
-      <span className="chip positive">{left.entity.label} · {join.entities.length} 个</span>
+      <span className="chip positive">{entityLabel} · {join.entities.length} 个</span>
       <span className="chip">{join.days.length} 天</span>
-      <span className="chip">{salesSpec?.label ?? '销售'} × {inventorySpec?.label ?? '库存'}</span>
+      <span className="chip">{leftSpec.label} × {rightSpec.label}</span>
     </div>
-    {(join.sales_only > 0 || join.inventory_only > 0) && <section className="notice" aria-label="关联提示">
+    {(join.left_only > 0 || join.right_only > 0) && <section className="notice" aria-label="关联提示">
       <strong>关联提示</strong>
       <ul>
-        {join.sales_only > 0 && <li>有 {join.sales_only} 个日期点只有销售数据，没有对应库存。</li>}
-        {join.inventory_only > 0 && <li>有 {join.inventory_only} 个日期点只有库存数据，没有对应销售。</li>}
+        {join.left_only > 0 && <li>有 {join.left_only} 个日期点只有「{left.name}」的数据，缺少「{right.name}」的对应值。</li>}
+        {join.right_only > 0 && <li>有 {join.right_only} 个日期点只有「{right.name}」的数据，缺少「{left.name}」的对应值。</li>}
       </ul>
     </section>}
     <section className="card chart-card">
-      <h2>销售与库存联动</h2>
-      <p>左轴为{salesSpec?.label ?? '销售'}，右轴为{inventorySpec?.label ?? '库存'}，按日对齐。</p>
+      <h2>{leftSpec.label}与{rightSpec.label}联动</h2>
+      <p>左轴为{leftSpec.label}，右轴为{rightSpec.label}，按日对齐。</p>
       {join.entities.map(entity => <div key={entity}>
         <h3>{entity}</h3>
         <DualAxisChart days={join.days}
-          sales={join.pairs[entity].map(point => point.sales)}
-          inventory={join.pairs[entity].map(point => point.inventory)}
-          salesSpec={salesSpec} inventorySpec={inventorySpec}
-          label={entity + '的销售与库存联动折线图'} />
+          left={join.pairs[entity].map(point => point.left)}
+          right={join.pairs[entity].map(point => point.right)}
+          leftSpec={leftSpec} rightSpec={rightSpec}
+          label={entity + '的' + leftSpec.label + '与' + rightSpec.label + '联动折线图'} />
       </div>)}
     </section>
     <section className="card">
       <h2>关联明细</h2>
       <div className="table-wrap">
         <table>
-          <thead><tr><th scope="col">商品</th><th scope="col">日期</th>
-            <th scope="col" className="number">{salesSpec?.label ?? '销售'}</th>
-            <th scope="col" className="number">{inventorySpec?.label ?? '库存'}</th></tr></thead>
+          <thead><tr><th scope="col">{entityLabel}</th><th scope="col">日期</th>
+            <th scope="col" className="number">{leftSpec.label}</th>
+            <th scope="col" className="number">{rightSpec.label}</th></tr></thead>
           <tbody>{join.entities.flatMap(entity => join.pairs[entity].map(point => <tr key={entity + point.day}>
             <th scope="row">{entity}</th>
             <td>{point.day}</td>
-            <td className="number">{metricText(salesSpec, point.sales)}</td>
-            <td className="number">{metricText(inventorySpec, point.inventory)}</td>
+            <td className="number">{metricText(leftSpec, point.left)}</td>
+            <td className="number">{metricText(rightSpec, point.right)}</td>
           </tr>))}</tbody>
         </table>
       </div>

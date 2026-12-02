@@ -8,7 +8,7 @@ export type Metrics = Record<string, number | null>
 export type Change = { absolute: number | null; relative: number | null }
 export type Comparison = Record<PeriodKey, Metrics> & { changes: Record<string, Change> }
 export type Product = Comparison & {
-  asin: string
+  entity: string
   title: string
   parent_asin: string | null
   presence: 'both' | 'current_only' | 'previous_only'
@@ -69,11 +69,14 @@ export type Joined = {
   join: {
     entities: string[]
     days: string[]
-    pairs: Record<string, { day: string; sales: number | null; inventory: number | null }[]>
+    pairs: Record<string, { day: string; left: number | null; right: number | null }[]>
     matched: number
-    sales_only: number
-    inventory_only: number
-    primary: string
+    left_only: number
+    right_only: number
+    left_metric: string
+    right_metric: string
+    left_label: MetricSpec
+    right_label: MetricSpec
   }
 }
 

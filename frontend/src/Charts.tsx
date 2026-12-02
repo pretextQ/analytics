@@ -23,9 +23,9 @@ const valueAxis = { type: 'value' as const, axisLabel: { color: '#5f7067' },
 const compact = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 })
 
 function categoryAxis(products: Product[]) {
-  const labels = new Map(products.map(product => [product.asin, productName(product)]))
-  return { type: 'category' as const, inverse: true, data: products.map(p => p.asin),
-    axisLabel: { formatter: (asin: string) => labels.get(asin) ?? asin, width: 100, overflow: 'truncate' as const },
+  const labels = new Map(products.map(product => [product.entity, productName(product)]))
+  return { type: 'category' as const, inverse: true, data: products.map(p => p.entity),
+    axisLabel: { formatter: (entity: string) => labels.get(entity) ?? entity, width: 100, overflow: 'truncate' as const },
     axisTick: { show: false }, axisLine: { lineStyle: { color: '#dce4dc' } } }
 }
 
@@ -38,7 +38,7 @@ function axisLabel(kind: MetricKind | undefined) {
   return '{value}'
 }
 
-type ChartProps = { option: EChartsOption; label: string; onProduct: (asin: string) => void }
+type ChartProps = { option: EChartsOption; label: string; onProduct: (entity: string) => void }
 
 function Chart({ option, label, onProduct }: ChartProps) {
   const container = useRef<HTMLDivElement>(null)
@@ -51,8 +51,8 @@ function Chart({ option, label, onProduct }: ChartProps) {
     const chart = init(container.current)
     instance.current = chart
     chart.on('click', (event) => {
-      const data = event.data as { asin?: string } | undefined
-      if (data?.asin) select.current(data.asin)
+      const data = event.data as { entity?: string } | undefined
+      if (data?.entity) select.current(data.entity)
     })
     const observer = new ResizeObserver(() => chart.resize())
     observer.observe(container.current)
@@ -93,7 +93,7 @@ export function ChangeChart({ products, metric, spec, entityLabel, onProduct }: 
         type: 'bar', barMaxWidth: 20,
         data: rows.map(product => {
           const delta = product.changes[metric]?.absolute ?? 0
-          return { value: delta, name: productName(product), asin: product.asin,
+          return { value: delta, name: productName(product), entity: product.entity,
             itemStyle: { color: delta < 0 ? red : green, borderRadius: 3 } }
         }),
       }],
@@ -112,9 +112,9 @@ export function CompositionChart({ products, metric, spec, onProduct }: {
     const key = metric
     const sorted = [...products].filter(p => (p.current[key] ?? 0) > 0)
       .sort((a, b) => (b.current[key] ?? 0) - (a.current[key] ?? 0))
-    const top = sorted.slice(0, 5).map(p => ({ name: p.asin, value: p.current[key] ?? 0, asin: p.asin }))
+    const top = sorted.slice(0, 5).map(p => ({ name: p.entity, value: p.current[key] ?? 0, entity: p.entity }))
     const remaining = sorted.slice(5).reduce((sum, p) => sum + (p.current[key] ?? 0), 0)
-    const names = new Map(sorted.map(p => [p.asin, productName(p)]))
+    const names = new Map(sorted.map(p => [p.entity, productName(p)]))
     const label = (name: string) => names.get(name) ?? name
     const values = remaining > 0 ? [...top, { name: '其他商品', value: remaining }] : top
     const sum = sorted.reduce((acc, p) => acc + (p.current[key] ?? 0), 0)
@@ -160,7 +160,7 @@ export function CompareChart({ products, metric, spec, entityLabel, onProduct }:
   const option = useMemo<EChartsOption>(() => {
     const rows = [...products].sort((a, b) => (b.current[key] ?? 0) - (a.current[key] ?? 0)).slice(0, 8)
     const makeData = (period: 'current' | 'previous') =>
-      rows.map(p => ({ name: productName(p), value: p[period][key] ?? 0, asin: p.asin }))
+      rows.map(p => ({ name: productName(p), value: p[period][key] ?? 0, entity: p.entity }))
     return {
       color: [lightGreen, green],
       grid: { ...grid, bottom: 28 },
@@ -178,36 +178,36 @@ export function CompareChart({ products, metric, spec, entityLabel, onProduct }:
   return <Chart label={'按' + entityLabel + '对比两期' + (spec?.label ?? metric) + '的条形图'} onProduct={onProduct} option={option} />
 }
 
-export function DualAxisChart({ days, sales, inventory, salesSpec, inventorySpec, label }: {
+export function DualAxisChart({ days, left, right, leftSpec, rightSpec, label }: {
   days: string[]
-  sales: (number | null)[]
-  inventory: (number | null)[]
-  salesSpec?: MetricSpec
-  inventorySpec?: MetricSpec
+  left: (number | null)[]
+  right: (number | null)[]
+  leftSpec?: MetricSpec
+  rightSpec?: MetricSpec
   label: string
 }) {
   const option = useMemo<EChartsOption>(() => ({
     grid: { ...grid, bottom: 26, right: 56 },
-    legend: { bottom: 0, data: [salesSpec?.label ?? '销售', inventorySpec?.label ?? '库存'] },
+    legend: { bottom: 0, data: [leftSpec?.label ?? '左', rightSpec?.label ?? '右'] },
     tooltip: { ...tooltip, trigger: 'axis' },
     xAxis: { type: 'category', boundaryGap: false, data: days,
       axisLabel: { color: '#5f7067', formatter: (value: string) => value.slice(5) },
       axisTick: { show: false }, axisLine: { lineStyle: { color: '#dce4dc' } } },
     yAxis: [
-      { type: 'value', name: salesSpec?.label, nameTextStyle: { color: '#5f7067', fontSize: 11 },
-        axisLabel: { color: '#5f7067', formatter: axisLabel(salesSpec?.kind) },
+      { type: 'value', name: leftSpec?.label, nameTextStyle: { color: '#5f7067', fontSize: 11 },
+        axisLabel: { color: '#5f7067', formatter: axisLabel(leftSpec?.kind) },
         splitLine: { lineStyle: { color: '#e4ebe5' } } },
-      { type: 'value', name: inventorySpec?.label, nameTextStyle: { color: '#8a7a5c', fontSize: 11 },
+      { type: 'value', name: rightSpec?.label, nameTextStyle: { color: '#8a7a5c', fontSize: 11 },
         axisLabel: { color: '#8a7a5c' }, splitLine: { show: false } },
     ],
     series: [
-      { name: salesSpec?.label ?? '销售', type: 'line', yAxisIndex: 0, smooth: false,
-        symbolSize: 5, lineStyle: { width: 2, color: green }, itemStyle: { color: green }, data: sales },
-      { name: inventorySpec?.label ?? '库存', type: 'line', yAxisIndex: 1, smooth: false,
+      { name: leftSpec?.label ?? '左', type: 'line', yAxisIndex: 0, smooth: false,
+        symbolSize: 5, lineStyle: { width: 2, color: green }, itemStyle: { color: green }, data: left },
+      { name: rightSpec?.label ?? '右', type: 'line', yAxisIndex: 1, smooth: false,
         symbolSize: 5, lineStyle: { width: 2, color: '#c4a075', type: 'dashed' },
-        itemStyle: { color: '#c4a075' }, data: inventory },
+        itemStyle: { color: '#c4a075' }, data: right },
     ],
-  }), [days, sales, inventory, salesSpec, inventorySpec])
+  }), [days, left, right, leftSpec, rightSpec])
   return <Chart label={label} option={option} onProduct={() => {}} />
 }
 

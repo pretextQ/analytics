@@ -35,8 +35,8 @@ class AnalysisTests(TestCase):
         self.assertEqual(totals["previous"]["conversion"], 11 / 105)
         self.assertEqual(totals["changes"]["sales_cents"]["absolute"], 700)
         self.assertAlmostEqual(totals["changes"]["conversion"]["absolute"], 12 / 80 - 11 / 105)
-        self.assertEqual([product["asin"] for product in result["declines"]], ["A", "C"])
-        actual = {product["asin"]: product for product in result["products"]}
+        self.assertEqual([product["entity"] for product in result["declines"]], ["A", "C"])
+        actual = {product["entity"]: product for product in result["products"]}
         self.assertEqual(actual["A"]["title"], "商品 A")
         self.assertEqual(actual["B"]["presence"], "current_only")
         self.assertEqual(actual["C"]["presence"], "previous_only")
@@ -47,9 +47,9 @@ class AnalysisTests(TestCase):
 
     def test_rules_distinguish_observations_and_items_to_check(self):
         product = analyze(self.report())["declines"][0]
-        self.assertIn("商品会话数较上期下滑至少 10%。", product["observations"])
+        self.assertIn("访问会话较上期下滑至少 10%。", product["observations"])
         self.assertTrue(all(suggestion.startswith("核查") for suggestion in product["suggestions"]))
-        self.assertTrue(any("广告投放" in suggestion for suggestion in product["suggestions"]))
+        self.assertTrue(any("访问会话" in suggestion for suggestion in product["suggestions"]))
 
     def test_overall_conversion_is_undefined_without_sessions(self):
         current = Period(
@@ -91,6 +91,47 @@ class AnalysisTests(TestCase):
         self.assertEqual(result["totals"]["previous"]["handle_rate"], 1.0)
         self.assertEqual(result["totals"]["changes"]["tickets"]["absolute"], 20)
         self.assertEqual(result["declines"], [])
+
+    def test_join_uses_template_declared_metrics(self):
+        """The join must not assume a sales/inventory pair."""
+
+        from backend.analysis import joined_series
+        from backend.models import Period
+
+        left = Period(
+            self.current.start, self.current.end, "l.csv",
+            [ProductRow("A", "", "", {"tickets": 40}, self.current.start)],
+        )
+        right = Period(
+            self.current.start, self.current.end, "r.csv",
+            [ProductRow("A", "", "", {"clicks": 7}, self.current.start)],
+        )
+        result = joined_series(
+            left.rows, right.rows, left_metric="tickets", right_metric="clicks",
+        )
+        self.assertEqual(result["left_metric"], "tickets")
+        self.assertEqual(result["right_metric"], "clicks")
+        self.assertEqual(result["matched"], 1)
+        point = result["pairs"]["A"][0]
+        self.assertEqual(point["left"], 40)
+        self.assertEqual(point["right"], 7)
+
+    def test_link_metric_must_be_a_declared_metric(self):
+        broken = ReportTemplate(
+            key="badlink-v1", name="坏关联", site="US", currency="USD",
+            fields=(
+                Field("a", "A", True, ("a",)),
+                Field("title", "标题", False, ("title",)),
+                Field("parent_asin", "父级", False, ("parent",)),
+                Field("currency", "币种", False, ("currency",)),
+            ),
+            metrics=(MetricSpec("a", "A", "count"),),
+            entity=EntitySpec("a", "A", r"[A-Z0-9]{10}"),
+            link_metric="missing_metric",
+        )
+        with self.assertRaises(ValueError) as error:
+            _check_template(broken)
+        self.assertIn("link metric", str(error.exception))
 
     def test_template_diagnostics_must_reference_known_metrics(self):
         broken = ReportTemplate(

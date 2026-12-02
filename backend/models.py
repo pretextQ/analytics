@@ -63,7 +63,15 @@ EMPTY_METRICS = ZeroMetrics()
 
 @dataclass(frozen=True)
 class ProductRow:
-    asin: str
+    """One report row, keyed by the template's entity column.
+
+    `entity` holds whatever the template declares as its key: a child ASIN
+    for the product templates, a campaign name for the ads template.
+    `parent_asin` keeps its name because it mirrors the Amazon source
+    column and is empty for templates without that column.
+    """
+
+    entity: str
     title: str
     parent_asin: str
     metrics: Mapping[str, int]

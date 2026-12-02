@@ -74,11 +74,17 @@ class ReportTemplate:
     marketplace_field: str = ""
     currency_field: str = "currency"
     date_field: str = ""
+    link_metric: str = ""
     quantities: dict[str, set[str]] | None = None
 
     @property
     def daily(self) -> bool:
         return bool(self.date_field)
+
+    @property
+    def linkable_metric(self) -> str:
+        """Metric exposed when this report is joined with another."""
+        return self.link_metric or (self.diagnostics.primary if self.diagnostics else "")
 
     def markets(self) -> set[str]:
         return MARKETS.get(self.site, set())
@@ -185,6 +191,7 @@ AMAZON_DAILY = ReportTemplate(
     diagnostics=Diagnostics("sales_cents", "sessions", "conversion", "sales_cents", "units"),
     date_field="date",
     parent_field="",
+    link_metric="sales_cents",
 )
 
 AMAZON_INVENTORY = ReportTemplate(
@@ -211,6 +218,7 @@ AMAZON_INVENTORY = ReportTemplate(
     ratios=(),
     diagnostics=None,
     currency_field="",
+    link_metric="available",
 )
 
 TEMPLATES: dict[str, ReportTemplate] = {
@@ -406,6 +414,10 @@ def _check_template(template: ReportTemplate) -> None:
         template.entity.key, template.title_field, template.parent_field,
         template.marketplace_field, template.currency_field,
     }
+    if template.link_metric and template.link_metric not in template.metric_keys:
+        raise ValueError(
+            f"Template {template.key} declares an unknown link metric: {template.link_metric}"
+        )
     missing = sorted(item for item in referenced if item and item not in field_keys)
     if missing:
         raise ValueError(f"Template {template.key} references undeclared fields: {', '.join(missing)}")
@@ -538,8 +550,8 @@ def parse_report(
 
     current, previous = periods["current"], periods["previous"]
     entity_label = template.entity.label
-    current_keys = {row.asin for row in current.rows}
-    previous_keys = {row.asin for row in previous.rows}
+    current_keys = {row.entity for row in current.rows}
+    previous_keys = {row.entity for row in previous.rows}
     warnings = []
     if current_keys != previous_keys:
         warnings.append(
