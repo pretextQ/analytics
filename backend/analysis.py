@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date
 from fractions import Fraction
 from typing import Optional
 
@@ -160,6 +161,35 @@ def analyze(report: Report, rules_version: str = RULES_VERSION, template: Report
         "declines": declines,
         "period_days": (report.current.end - report.current.start).days + 1,
         "primary_metric": primary,
+        "timeseries": _timeseries(report, template),
+    }
+
+
+def _daily_totals(rows, day: date, template: ReportTemplate) -> dict:
+    return {spec.key: sum(row.metrics.get(spec.key, 0) for row in rows if row.day == day) for spec in template.metrics}
+
+
+def _timeseries(report: Report, template: ReportTemplate) -> dict:
+    """Per-day totals for daily reports; unavailable for period-aggregated ones."""
+
+    if not template.daily:
+        return {"available": False, "days": [], "series": {}}
+    days = sorted({row.day for row in report.current.rows if row.day is not None})
+    series = {
+        spec.key: [_daily_totals(report.current.rows, day, template)[spec.key] for day in days]
+        for spec in template.metrics
+    }
+    for spec in template.ratios:
+        series[spec.key] = [
+            spec.compute(_daily_totals(report.current.rows, day, template)) for day in days
+        ]
+        series[spec.key] = [
+            float(value) if value is not None else None for value in series[spec.key]
+        ]
+    return {
+        "available": bool(days),
+        "days": [day.isoformat() for day in days],
+        "series": series,
     }
 
 

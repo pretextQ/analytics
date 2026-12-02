@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react'
-import { BarChart, PieChart } from 'echarts/charts'
+import { BarChart, LineChart, PieChart } from 'echarts/charts'
 import { AriaComponent, GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
 import { init, use } from 'echarts/core'
 import type { EChartsType } from 'echarts/core'
@@ -8,7 +8,7 @@ import { CanvasRenderer } from 'echarts/renderers'
 import type { MetricKind, MetricSpec, Product } from './api'
 import { metricText, productName, signedText } from './format'
 
-use([BarChart, PieChart, AriaComponent, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
+use([BarChart, LineChart, PieChart, AriaComponent, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
 
 const green = '#33735b'
 const lightGreen = '#a7b683'
@@ -70,7 +70,7 @@ function Chart({ option, label, onProduct }: ChartProps) {
       : { ...defaults, ...option }, true)
   }, [option])
 
-  return <div className="chart" role="img" aria-label={label} ref={container} />
+  return <div className="chart" role="img" aria-label={label} data-chart-label={label} ref={container} />
 }
 
 export function ChangeChart({ products, metric, spec, entityLabel, onProduct }: {
@@ -176,4 +176,40 @@ export function CompareChart({ products, metric, spec, entityLabel, onProduct }:
     }
   }, [products, metric, spec, entityLabel])
   return <Chart label={'按' + entityLabel + '对比两期' + (spec?.label ?? metric) + '的条形图'} onProduct={onProduct} option={option} />
+}
+
+export function TrendChart({ days, values, spec, previous, onProduct }: {
+  days: string[]
+  values: (number | null)[]
+  spec?: MetricSpec
+  previous?: { days: string[]; values: (number | null)[] }
+  onProduct?: ChartProps['onProduct']
+}) {
+  const option = useMemo<EChartsOption>(() => {
+    const series: EChartsOption['series'] = [{
+      name: '本期', type: 'line', smooth: false, showSymbol: days.length <= 14,
+      symbolSize: 6, lineStyle: { width: 2, color: green }, itemStyle: { color: green },
+      areaStyle: { color: 'rgba(51,115,91,.10)' },
+      data: values,
+    }]
+    if (previous?.values?.length) {
+      series.push({
+        name: '对照期', type: 'line', smooth: false, showSymbol: false,
+        lineStyle: { width: 1.5, color: lightGreen, type: 'dashed' }, itemStyle: { color: lightGreen },
+        data: previous.values,
+      })
+    }
+    return {
+      color: spec?.kind === 'money' ? [green, lightGreen] : [green, lightGreen],
+      grid: { ...grid, bottom: 26, left: 8, right: 18, top: 22 },
+      legend: previous?.values?.length ? { bottom: 0 } : undefined,
+      tooltip: { ...tooltip, trigger: 'axis', valueFormatter: (value) => metricText(spec, Number(value)) },
+      xAxis: { type: 'category', boundaryGap: false, data: days,
+        axisLabel: { color: '#5f7067', formatter: (value: string) => value.slice(5) },
+        axisTick: { show: false }, axisLine: { lineStyle: { color: '#dce4dc' } } },
+      yAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: axisLabel(spec?.kind) } },
+      series,
+    }
+  }, [days, values, spec, previous])
+  return <Chart label={'按日期的' + (spec?.label ?? '指标') + '趋势折线图'} onProduct={onProduct ?? (() => {})} option={option} />
 }

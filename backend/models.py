@@ -67,6 +67,7 @@ class ProductRow:
     title: str
     parent_asin: str
     metrics: Mapping[str, int]
+    day: date | None = None
 
 
 @dataclass(frozen=True)
@@ -77,11 +78,14 @@ class Period:
     rows: list[ProductRow]
 
     def metadata(self) -> dict:
+        days = sorted({row.day for row in self.rows if row.day is not None})
         return {
             "start": self.start.isoformat(),
             "end": self.end.isoformat(),
             "filename": self.filename,
             "row_count": len(self.rows),
+            "grain": "daily" if days else "period",
+            "days": len(days),
         }
 
 

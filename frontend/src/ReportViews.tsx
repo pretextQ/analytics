@@ -1,7 +1,7 @@
 import { useId } from 'react'
 import type { ReactNode } from 'react'
 import type { ChartConfig, Comparison, Dashboard, DashboardConfig, MetricSpec, Product } from './api'
-import { ChangeChart, CompareChart, CompositionChart } from './Charts'
+import { ChangeChart, CompareChart, CompositionChart, TrendChart } from './Charts'
 import { changeTone, metricText, periodText, presenceText, productName, ratioText, relativeText, signedText, specOf } from './format'
 
 type ReportProps = { report: Dashboard; onProduct: (asin: string) => void }
@@ -133,6 +133,7 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
   const nameId = useId()
   const primary = report.metrics[0]
   const entityLabel = report.entity.label
+  const trendMetric = report.analysis.primary_metric
   return <>
     <header className="page-title">
       <div><h1>{report.name}</h1><p>对比两期{primary?.label ?? '指标'}及其构成。</p></div>
@@ -152,6 +153,16 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
     {notice}
     <ReportPills report={report} />
     <MetricCards comparison={report.analysis.totals} config={report.config} specs={report.metrics} />
+    {report.analysis.timeseries?.available && <section className="card chart-card">
+      <div className="panel-heading">
+        <h2>{primary?.label}每日趋势</h2>
+        <span className="chip">{report.periods.current.grain === 'daily' ? '每日明细' : '按日汇总'}</span>
+      </div>
+      <p>本期 {report.analysis.timeseries.days.length} 天的{primary?.label}走势，数据来自按日导出的明细。</p>
+      <TrendChart days={report.analysis.timeseries.days}
+        values={report.analysis.timeseries.series[trendMetric] ?? []}
+        spec={specOf(report.metrics, trendMetric)} />
+    </section>}
     <div className="overview-grid">
       <section className="card chart-card">
         <h2>{primary?.label}变化</h2><p>按{entityLabel}查看两期{primary?.label}差额，最多显示变化最大的 8 个{entityLabel}。</p>
@@ -166,7 +177,7 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
     </div>
     <Findings declines={report.analysis.declines} onProduct={onProduct} spec={primary} />
     <section className="card">
-      <h2>{entityLabel}明细</h2><p>按{entityLabel}对齐，共 {report.analysis.products.length} 个{entityLabel}。选择后查看两期完整指标。</p>
+      <h2>{entityLabel} 明细</h2><p>按{entityLabel}对齐，共 {report.analysis.products.length} 个{entityLabel}。选择后查看两期完整指标。</p>
       <ProductTable products={report.analysis.products} onProduct={onProduct} specs={report.metrics} />
     </section>
   </>

@@ -85,6 +85,8 @@ dl, dd { margin: 0; }
 .findings-grid, .file-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .explore-grid { grid-template-columns: minmax(0, 7fr) minmax(0, 3fr); }
 .chart { width: 100%; height: 243px; margin-top: 5px; }
+.chart-card .chart:has(canvas) { margin-top: 8px; }
+.trend .chart { height: 260px; }
 .explore-grid .chart { height: 330px; }
 .chart-empty { min-height: 243px; display: grid; place-items: center; color: var(--muted); font-size: 13px; }
 .composition { position: relative; container-type: inline-size; }

@@ -111,6 +111,7 @@ try {
   await page.getByText('(Child) ASIN', { exact: true }).first().waitFor();
   assert.equal((await saved()).length, 0, 'CSV preview wrote a dashboard');
   await page.getByRole('button', { name: '返回导入' }).click();
+  await page.getByLabel('报表模板').selectOption({ label: '亚马逊美国站商品周报' });
   await page.getByRole('button', { name: /使用(?:示例|模拟)数据/ }).click();
   await page.getByText(/amazon-us-current\.csv/).first().waitFor();
   assert.equal((await saved()).length, 0, 'Preview wrote a dashboard');
@@ -161,13 +162,23 @@ try {
   await page.getByRole('heading', { name: /^亚马逊美国站广告活动周报/ }).waitFor();
   await page.getByText(/广告花费/).first().waitFor();
   await page.getByText(/ACOS/).first().waitFor();
-  await page.getByRole('heading', { name: /广告活动明细/ }).waitFor();
+  await page.getByRole('heading', { name: /广告活动 明细/ }).waitFor();
   assert.equal((await saved()).length, 2, 'ads dashboard was not saved');
   await page.getByRole('link', { name: '数据探索' }).click();
   await page.getByRole('button', { name: '点击量' }).click();
   await page.waitForResponse((response) => response.url().endsWith('/config') && response.ok());
   await page.getByRole('navigation').getByRole('link', { name: '分析看板', exact: true }).click();
   await page.getByRole('heading', { name: /^亚马逊美国站广告活动周报/ }).waitFor();
+
+  await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
+  await page.getByLabel('报表模板').selectOption({ label: '亚马逊美国站每日明细' });
+  await page.getByRole('button', { name: /使用(?:示例|模拟)数据/ }).click();
+  await page.getByText(/amazon-daily-current\.csv/).first().waitFor();
+  await page.getByRole('button', { name: /保存.*(?:看板|报表)|生成看板/ }).click();
+  await page.getByRole('heading', { name: /^亚马逊美国站每日明细/ }).waitFor();
+  await page.getByText(/每日趋势/).first().waitFor();
+  await page.locator('[data-chart-label="按日期的销售额趋势折线图"]').waitFor();
+  assert.equal((await saved()).length, 3, 'daily dashboard was not saved');
 
   const usBoard = boards[0].id;
   await page.evaluate((id) => { window.location.hash = '#/dashboard/' + id }, usBoard);

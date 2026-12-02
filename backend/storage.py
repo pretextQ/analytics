@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import timezone
+from datetime import date, timezone
 from pathlib import Path
 from threading import RLock
 
@@ -46,19 +46,24 @@ CREATE TABLE IF NOT EXISTS report_entities (
     dashboard_id VARCHAR NOT NULL,
     period VARCHAR NOT NULL CHECK (period IN ('current', 'previous')),
     entity VARCHAR NOT NULL,
+    day DATE NOT NULL,
     title VARCHAR NOT NULL,
     parent VARCHAR NOT NULL,
-    PRIMARY KEY (dashboard_id, period, entity)
+    PRIMARY KEY (dashboard_id, period, entity, day)
 );
 CREATE TABLE IF NOT EXISTS report_metrics (
     dashboard_id VARCHAR NOT NULL,
     period VARCHAR NOT NULL CHECK (period IN ('current', 'previous')),
     entity VARCHAR NOT NULL,
+    day DATE NOT NULL,
     metric VARCHAR NOT NULL,
     value BIGINT NOT NULL,
-    PRIMARY KEY (dashboard_id, period, entity, metric)
+    PRIMARY KEY (dashboard_id, period, entity, day, metric)
 );
 """
+# Rows from a period-aggregated template have no individual day. They use
+# this sentinel so the primary key stays non-null; it never reaches the API.
+PERIOD_SENTINEL = "0001-01-01"
 LEGACY_METRICS = ("sales_cents", "units", "sessions")
 
 
@@ -135,8 +140,48 @@ class DashboardStore:
 
     @staticmethod
     def _prepare(connection) -> None:
+        # Create anything missing, upgrade tables predating the day column,
+        # then fold legacy report_rows into the long-table shape.
+        DashboardStore._ensure_day_column(connection, "report_entities")
+        DashboardStore._ensure_day_column(connection, "report_metrics")
         connection.execute(SCHEMA)
         DashboardStore._migrate_legacy(connection)
+
+    @staticmethod
+    def _ensure_day_column(connection, table: str) -> None:
+        """Bring a table created before daily rows existed up to the new shape.
+
+        DuckDB cannot add a column to a primary key, so the table is rebuilt
+        with the day column included and the existing rows are re-inserted
+        under the period sentinel.
+        """
+
+        if not DashboardStore._has_table(connection, table):
+            return
+        columns = connection.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = ?", [table]
+        ).fetchall()
+        if any(name == "day" for (name,) in columns):
+            return
+        connection.execute(f"ALTER TABLE {table} RENAME TO {table}_preday")
+        connection.execute(SCHEMA)
+        if table == "report_entities":
+            connection.execute(
+                """
+                INSERT INTO report_entities (dashboard_id, period, entity, day, title, parent)
+                SELECT dashboard_id, period, entity, DATE '0001-01-01', title, parent
+                FROM report_entities_preday
+                """
+            )
+        else:
+            connection.execute(
+                """
+                INSERT INTO report_metrics (dashboard_id, period, entity, day, metric, value)
+                SELECT dashboard_id, period, entity, DATE '0001-01-01', metric, value
+                FROM report_metrics_preday
+                """
+            )
+        connection.execute(f"DROP TABLE {table}_preday")
 
     @staticmethod
     def _has_table(connection, name: str) -> bool:
@@ -156,15 +201,15 @@ class DashboardStore:
             return
         connection.execute(
             """
-            INSERT INTO report_entities (dashboard_id, period, entity, title, parent)
-            SELECT dashboard_id, period, asin, title, parent_asin FROM report_rows
+            INSERT INTO report_entities (dashboard_id, period, entity, day, title, parent)
+            SELECT dashboard_id, period, asin, DATE '0001-01-01', title, parent_asin FROM report_rows
             """
         )
         for metric in LEGACY_METRICS:
             connection.execute(
                 f"""
-                INSERT INTO report_metrics (dashboard_id, period, entity, metric, value)
-                SELECT dashboard_id, period, asin, ?, {metric} FROM report_rows
+                INSERT INTO report_metrics (dashboard_id, period, entity, day, metric, value)
+                SELECT dashboard_id, period, asin, DATE '0001-01-01', ?, {metric} FROM report_rows
                 """,
                 [metric],
             )
@@ -198,27 +243,31 @@ class DashboardStore:
                         connection.execute(
                             """
                             INSERT INTO report_entities
-                            SELECT ?, ?, unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), unnest(?::VARCHAR[])
+                            SELECT ?, ?, unnest(?::VARCHAR[]), unnest(?::DATE[]),
+                                   unnest(?::VARCHAR[]), unnest(?::VARCHAR[])
                             """,
                             [
                                 dashboard_id, key,
-                                [row.asin for row in period.rows], [row.title for row in period.rows],
-                                [row.parent_asin for row in period.rows],
+                                [row.asin for row in period.rows],
+                                [row.day or date.min for row in period.rows],
+                                [row.title for row in period.rows], [row.parent_asin for row in period.rows],
                             ],
                         )
-                        metric_keys, entities, values = [], [], []
+                        metric_keys, entities, days, values = [], [], [], []
                         for row in period.rows:
                             for metric, value in row.metrics.items():
                                 metric_keys.append(metric)
                                 entities.append(row.asin)
+                                days.append(row.day or date.min)
                                 values.append(value)
                         if metric_keys:
                             connection.execute(
                                 """
                                 INSERT INTO report_metrics
-                                SELECT ?, ?, unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), unnest(?::BIGINT[])
+                                SELECT ?, ?, unnest(?::VARCHAR[]), unnest(?::DATE[]),
+                                       unnest(?::VARCHAR[]), unnest(?::BIGINT[])
                                 """,
-                                [dashboard_id, key, entities, metric_keys, values],
+                                [dashboard_id, key, entities, days, metric_keys, values],
                             )
                     connection.execute("COMMIT")
                     saved = self._load(connection, dashboard_id)
@@ -261,26 +310,31 @@ class DashboardStore:
             return None
         meta = dict(zip(HEADER_COLUMNS, header))
         rows = {"current": {}, "previous": {}}
-        for period, entity, title, parent in connection.execute(
+        for period, entity, day, title, parent in connection.execute(
             """
-            SELECT period, entity, title, parent
-            FROM report_entities WHERE dashboard_id = ? ORDER BY entity
+            SELECT period, entity, day, title, parent
+            FROM report_entities WHERE dashboard_id = ? ORDER BY entity, day
             """,
             [dashboard_id],
         ).fetchall():
-            rows[period][entity] = [title, parent, {}]
-        for period, entity, metric, value in connection.execute(
+            rows[period][(entity, day)] = [title, parent, {}]
+        for period, entity, day, metric, value in connection.execute(
             """
-            SELECT period, entity, metric, value
+            SELECT period, entity, day, metric, value
             FROM report_metrics WHERE dashboard_id = ?
             """,
             [dashboard_id],
         ).fetchall():
-            rows[period][entity][2][metric] = value
+            rows[period][(entity, day)][2][metric] = value
         periods = {
             key: Period(
                 meta[f"{key}_start"], meta[f"{key}_end"], meta[f"{key}_filename"],
-                [ProductRow(asin, title, parent, metrics) for asin, (title, parent, metrics) in sorted(period_rows.items())],
+                [
+                    ProductRow(entity, title, parent, metrics, None if day == date.min else day)
+                    for (entity, day), (title, parent, metrics) in sorted(
+                        period_rows.items(), key=lambda item: (item[0][0], item[0][1] or date.min)
+                    )
+                ],
             )
             for key, period_rows in rows.items()
         }

@@ -245,6 +245,73 @@ class ReportApiTests(TestCase):
         self.assertEqual(ok.status_code, 200, ok.text)
         self.assertEqual(ok.json()["config"]["explore_metric"], "impressions")
 
+    def test_daily_template_exposes_a_time_series(self):
+        response = self.client.post("/api/preview/demo?template=amazon-us-daily-v1")
+        self.assertEqual(response.status_code, 200, response.text)
+        daily = response.json()
+        self.assertEqual(daily["template_key"], "amazon-us-daily-v1")
+        self.assertEqual(daily["periods"]["current"]["grain"], "daily")
+        self.assertEqual(daily["periods"]["current"]["days"], 7)
+        self.assertGreater(daily["periods"]["current"]["row_count"], 7)
+
+        series = daily["analysis"]["timeseries"]
+        self.assertTrue(series["available"])
+        self.assertEqual(len(series["days"]), 7)
+        self.assertEqual(series["days"][0], "2026-11-23")
+        self.assertEqual(series["days"][-1], "2026-11-29")
+        sales = series["series"]["sales_cents"]
+        self.assertEqual(len(sales), 7)
+        self.assertEqual(sum(sales), daily["analysis"]["totals"]["current"]["sales_cents"])
+        self.assertTrue(all(isinstance(value, (int, float)) for value in sales))
+        conversion = series["series"]["conversion"]
+        self.assertEqual(len(conversion), 7)
+        self.assertTrue(all(value is None or isinstance(value, float) for value in conversion))
+
+        saved = self.client.post("/api/dashboards", json={
+            "preview_id": daily["preview_id"], "name": "每日明细",
+        })
+        self.assertEqual(saved.status_code, 201, saved.text)
+        restored = self.client.get(f"/api/dashboards/{saved.json()['id']}").json()
+        self.assertEqual(restored["analysis"]["timeseries"], series)
+        self.assertTrue(restored["periods"]["current"]["grain"] == "daily")
+
+    def test_period_template_reports_no_time_series(self):
+        us = self.client.post("/api/preview/demo").json()
+        self.assertFalse(us["analysis"]["timeseries"]["available"])
+        self.assertEqual(us["periods"]["current"]["grain"], "period")
+
+    def test_daily_rows_must_fall_inside_the_selected_period(self):
+        header = "Date,(Child) ASIN,Title,Sessions - Total,Units Ordered,Ordered Product Sales\n"
+        current = header + "2026-12-05,B0TEST0001,A,10,1,$1\n"
+        previous = header + "2026-11-16,B0TEST0002,B,10,1,$1\n"
+        response = self.client.post(
+            "/api/preview",
+            data={**DATES, "template": "amazon-us-daily-v1"},
+            files={
+                "file_current": ("本期.csv", current.encode(), "text/csv"),
+                "file_previous": ("上期.csv", previous.encode(), "text/csv"),
+            },
+        )
+        self.assertEqual(response.status_code, 422, response.text)
+        errors = response.json()["detail"]["errors"]
+        self.assertTrue(any("不在所选周期内" in error["message"] for error in errors))
+
+    def test_duplicate_daily_row_is_rejected(self):
+        header = "Date,(Child) ASIN,Title,Sessions - Total,Units Ordered,Ordered Product Sales\n"
+        current = header + "2026-11-24,B0TEST0001,A,10,1,$1\n2026-11-24,b0test0001,A,5,1,$1\n"
+        previous = header + "2026-11-16,B0TEST0002,B,10,1,$1\n"
+        response = self.client.post(
+            "/api/preview",
+            data={**DATES, "template": "amazon-us-daily-v1"},
+            files={
+                "file_current": ("本期.csv", current.encode(), "text/csv"),
+                "file_previous": ("上期.csv", previous.encode(), "text/csv"),
+            },
+        )
+        self.assertEqual(response.status_code, 422, response.text)
+        errors = response.json()["detail"]["errors"]
+        self.assertTrue(any("重复" in error["message"] for error in errors))
+
     def test_demo_is_explicit_and_has_expected_rows(self):
         response = self.client.post("/api/preview/demo")
         self.assertEqual(response.status_code, 200, response.text)

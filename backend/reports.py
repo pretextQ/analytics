@@ -5,7 +5,7 @@ import io
 import re
 import unicodedata
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path, PureWindowsPath
 
 from .models import MetricSpec, Period, ProductRow, RatioSpec, Report
@@ -72,7 +72,12 @@ class ReportTemplate:
     title_field: str = "title"
     parent_field: str = "parent_asin"
     marketplace_field: str = ""
+    date_field: str = ""
     quantities: dict[str, set[str]] | None = None
+
+    @property
+    def daily(self) -> bool:
+        return bool(self.date_field)
 
     def markets(self) -> set[str]:
         return MARKETS.get(self.site, set())
@@ -153,7 +158,39 @@ AMAZON_ADS = ReportTemplate(
     diagnostics=Diagnostics("sales_cents", "impressions", "ctr", "spend_cents", "clicks"),
 )
 
-TEMPLATES: dict[str, ReportTemplate] = {AMAZON_US.key: AMAZON_US, AMAZON_ADS.key: AMAZON_ADS}
+AMAZON_DAILY = ReportTemplate(
+    key="amazon-us-daily-v1",
+    name="亚马逊美国站每日明细",
+    site="US",
+    currency="USD",
+    fields=(
+        Field("asin", "子 ASIN", True, ("(Child) ASIN", "Child ASIN", "子 ASIN", "（子）ASIN", "（子 ASIN）")),
+        Field("date", "日期", True, ("Date", "Day", "Report Date", "日期")),
+        Field("sales_cents", "订购商品销售额", True, ("Ordered Product Sales", "订购商品销售额", "已订购商品销售额")),
+        Field("units", "订购件数", True, ("Units Ordered", "订购件数", "已订购商品数量", "已订购件数")),
+        Field("sessions", "商品会话数", True, ("Sessions - Total", "Sessions", "会话数 - 总计", "会话数 – 总计", "商品会话数", "会话数")),
+        Field("title", "商品名称", False, ("Title", "Product Title", "商品名称", "标题")),
+        Field("site", "站点", False, ("Marketplace", "Marketplace ID", "站点", "商城")),
+        Field("currency", "币种", False, ("Currency", "Currency Code", "币种", "货币")),
+    ),
+    metrics=(
+        MetricSpec("sales_cents", "销售额", "money", "按日汇总子 ASIN 的订购商品销售额，以美分保存。"),
+        MetricSpec("units", "订购件数", "count", "按日汇总订购件数。"),
+        MetricSpec("sessions", "访问会话", "count", "按日汇总商品会话数。"),
+    ),
+    ratios=(
+        RatioSpec("conversion", "单位会话销量比", "units", "sessions", "订购件数 ÷ 商品会话数。零会话时无值。"),
+    ),
+    diagnostics=Diagnostics("sales_cents", "sessions", "conversion", "sales_cents", "units"),
+    date_field="date",
+    parent_field="",
+)
+
+TEMPLATES: dict[str, ReportTemplate] = {
+    AMAZON_US.key: AMAZON_US,
+    AMAZON_ADS.key: AMAZON_ADS,
+    AMAZON_DAILY.key: AMAZON_DAILY,
+}
 
 
 def template_for(key: str) -> ReportTemplate:
@@ -312,6 +349,26 @@ def _decimal(value: str) -> int:
     return scaled
 
 
+DATE_FORMATS = ("%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%Y%m%d")
+
+
+def _parse_day(value: str, period: str) -> date | None:
+    """Parse a date cell, returning None when the column is blank."""
+
+    text = (value or "").strip()
+    if not text:
+        return None
+    for pattern in DATE_FORMATS:
+        try:
+            parsed = datetime.strptime(text, pattern).date()
+        except ValueError:
+            continue
+        if parsed.isoformat() != text and pattern != "%Y%m%d":
+            continue
+        return parsed
+    raise ReportValidationError([issue(period, f"无法识别日期「{text}」，请使用 YYYY-MM-DD 格式。", field="日期")])
+
+
 def _check_template(template: ReportTemplate) -> None:
     field_keys = {field.key for field in template.fields}
     unknown = [spec.key for spec in template.metrics if spec.key not in field_keys]
@@ -349,8 +406,20 @@ def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) ->
     values = pd.DataFrame(columns, index=raw.index)
     entity = template.entity
     values[entity.key] = values[entity.key].map(entity.normalize)
-    duplicate_rows = values[entity.key].duplicated(keep="first")
-    first_rows = values.loc[~duplicate_rows].reset_index().set_index(entity.key)["index"].to_dict()
+    days = {}
+    if template.daily:
+        parsed_dates = values[template.date_field].map(lambda text: _parse_day(text, period))
+        day_errors = [item for item in parsed_dates if isinstance(item, ReportValidationError)]
+        if day_errors:
+            raise day_errors[0]
+        values[template.date_field] = parsed_dates
+        days = parsed_dates.to_dict()
+        duplicate_rows = values.duplicated(subset=[entity.key, template.date_field], keep="first")
+    else:
+        duplicate_rows = values[entity.key].duplicated(keep="first")
+    first_rows = values.loc[~duplicate_rows].reset_index().set_index(
+        [entity.key, template.date_field] if template.daily else [entity.key]
+    )["index"].to_dict()
     errors: list[dict] = []
     rows: list[ProductRow] = []
     field_labels = {field.key: field.label for field in template.fields}
@@ -358,10 +427,13 @@ def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) ->
     for record in values.itertuples():
         row_number = int(record.Index)
         key = getattr(record, entity.key)
+        day = days.get(row_number) if template.daily else None
         if not re.fullmatch(entity.pattern, key):
             errors.append(issue(period, f"{entity.label}格式不正确。", row=row_number, field=field_labels[entity.key]))
         elif duplicate_rows.at[row_number]:
-            errors.append(issue(period, f"{key} 与第 {first_rows[key]} 行重复，请导出按{entity.label}汇总的报表。", row=row_number, field=field_labels[entity.key]))
+            lookup = (key, day) if template.daily else key
+            scope = f"{key} 在 {day} 与第 {first_rows[lookup]} 行重复" if template.daily else f"{key} 与第 {first_rows[lookup]} 行重复"
+            errors.append(issue(period, f"{scope}，请确认每{entity.label}每天只出现一次。", row=row_number, field=field_labels[entity.key]))
         if template.marketplace_field and getattr(record, template.marketplace_field, ""):
             if _header_key(getattr(record, template.marketplace_field)) not in template.markets():
                 errors.append(issue(period, "此模板只接受美国站报表。", row=row_number, field=field_labels[template.marketplace_field]))
@@ -379,12 +451,18 @@ def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) ->
         if len(parsed) == len(template.metrics):
             title = getattr(record, template.title_field, "") if template.title_field else ""
             parent = getattr(record, template.parent_field, "") if template.parent_field else ""
-            rows.append(ProductRow(key, title, parent.upper() if parent else "", parsed))
+            rows.append(ProductRow(key, title, parent.upper() if parent else "", parsed, day))
     if errors:
         raise ReportValidationError(errors)
     for spec in template.metrics:
         if sum(row.metrics.get(spec.key, 0) for row in rows) > MAX_INTEGER:
             errors.append(issue(period, "列合计过大，请检查导出数据。", field=field_labels[spec.key]))
+    if template.daily:
+        outside = sorted({row.day for row in rows if row.day and not source.start <= row.day <= source.end})
+        if outside:
+            shown = "、".join(day.isoformat() for day in outside[:3])
+            more = "" if len(outside) <= 3 else f" 等 {len(outside)} 天"
+            errors.append(issue(period, f"明细日期 {shown}{more} 不在所选周期内，请核对日期范围。", field="日期"))
     if errors:
         raise ReportValidationError(errors)
     filename = PureWindowsPath(source.filename).name or f"{period}.csv"
@@ -449,6 +527,7 @@ def parse_report(
 DEMO_FILES = {
     AMAZON_US.key: ("amazon-us-current.csv", "amazon-us-previous.csv"),
     AMAZON_ADS.key: ("amazon-ads-current.csv", "amazon-ads-previous.csv"),
+    AMAZON_DAILY.key: ("amazon-daily-current.csv", "amazon-daily-previous.csv"),
 }
 DEMO_DATES = ((date(2026, 11, 23), date(2026, 11, 29)), (date(2026, 11, 16), date(2026, 11, 22)))
 

@@ -1,5 +1,5 @@
 export type DatePeriod = { start: string; end: string }
-export type Period = DatePeriod & { filename: string; row_count: number }
+export type Period = DatePeriod & { filename: string; row_count: number; grain?: 'daily' | 'period'; days?: number }
 export type PeriodKey = 'current' | 'previous'
 export type Field = { key: string; label: string; header: string | null; required: boolean }
 export type MetricKind = 'money' | 'count' | 'ratio'
@@ -44,6 +44,11 @@ type Report = Omit<DashboardSummary, 'id' | 'created_at'> & {
     declines: Product[]
     period_days: number
     primary_metric: string
+    timeseries: {
+      available: boolean
+      days: string[]
+      series: Record<string, (number | null)[]>
+    }
   }
 }
 export type Dashboard = Report & Pick<DashboardSummary, 'id' | 'created_at'>
