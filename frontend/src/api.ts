@@ -149,6 +149,33 @@ function json(method: string, body: unknown): RequestInit {
   return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
 }
 
+/** Fetch a file and hand it to the browser as a download. */
+async function download(path: string, init?: RequestInit): Promise<void> {
+  const response = await fetch('/api' + path, init).catch(() => {
+    throw new ApiError('无法连接本地服务，请确认后端已启动。')
+  })
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    const detail = data?.detail
+    if (typeof detail === 'string') throw new ApiError(detail)
+    if (detail && !Array.isArray(detail)) throw new ApiError(detail.message, detail.errors)
+    throw new ApiError('无法导出文件，请重试。')
+  }
+  const blob = await response.blob()
+  const disposition = response.headers.get('Content-Disposition') ?? ''
+  const encoded = /filename\*=UTF-8''([^;]+)/.exec(disposition)?.[1]
+  const plain = /filename="([^"]+)"/.exec(disposition)?.[1]
+  const name = encoded ? decodeURIComponent(encoded) : plain ?? 'export.csv'
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = name
+  document.body.append(anchor)
+  anchor.click()
+  anchor.remove()
+  URL.revokeObjectURL(url)
+}
+
 export const api = {
   list: () => request<{ dashboards: DashboardSummary[] }>('/dashboards'),
   dashboard: (id: string) => request<Dashboard>('/dashboards/' + encodeURIComponent(id)),
@@ -171,6 +198,12 @@ export const api = {
   ),
   entities: (id: string, query: EntityQuery) => request<EntityPage>(
     '/dashboards/' + encodeURIComponent(id) + '/entities', json('POST', query),
+  ),
+  exportComparison: (id: string, query: EntityQuery) => download(
+    '/dashboards/' + encodeURIComponent(id) + '/export', json('POST', query),
+  ),
+  exportJoined: (id: string, other: string) => download(
+    '/dashboards/' + encodeURIComponent(id) + '/joined/' + encodeURIComponent(other) + '/export',
   ),
   links: (id: string) => request<{ links: LinkSummary[] }>('/dashboards/' + encodeURIComponent(id) + '/links'),
   link: (id: string, other: string) => request<{ id: string }>(

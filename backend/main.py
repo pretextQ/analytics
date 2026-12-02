@@ -23,6 +23,7 @@ from .reports import (
     MAX_FILE_BYTES, TEMPLATES, PeriodInput, ReportTemplate, ReportValidationError,
     UnknownTemplateError, demo_report, issue, parse_report, template_for,
 )
+from .export import comparison_csv, joined_csv
 from .storage import DashboardStore
 
 logger = logging.getLogger(__name__)
@@ -268,6 +269,64 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
             for row in _declines(rows, metric)
         )
         return summary
+
+    def _csv_response(body: str, filename: str) -> Response:
+        # A filename with Chinese characters needs RFC 5987 encoding; the
+        # ASCII fallback keeps older clients from showing a mangled name.
+        from urllib.parse import quote
+
+        ascii_name = "".join(
+            char if char.isascii() and char not in '"\\' else "_" for char in filename
+        ) or "export.csv"
+        return Response(
+            content=body.encode("utf-8"),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition":
+                     f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename)}"},
+        )
+
+    @app.post("/api/dashboards/{dashboard_id}/export")
+    def export_entities(dashboard_id: str, query: EntityQuery | None = None) -> Response:
+        """Export the filtered comparison, covering every page of the filter."""
+
+        saved = storage.get(dashboard_id)
+        if saved is None:
+            raise _error(404, "找不到所选看板。")
+        template = template_for(saved["template"])
+        report = storage.report(dashboard_id)
+        query = query or EntityQuery()
+        try:
+            result = query_entities(
+                report, template,
+                search=query.search, presence=query.presence, sort=query.sort,
+                direction=query.direction, metric=query.metric,
+                offset=0, limit=len(report.current.rows) + len(report.previous.rows),
+            )
+        except ValueError as error:
+            raise _error(422, f"无法导出：{error}。") from None
+        body = comparison_csv(report, result["items"], template)
+        return _csv_response(body, f"{saved['name']}-对比.csv")
+
+    @app.get("/api/dashboards/{dashboard_id}/joined/{other_id}/export")
+    def export_joined(dashboard_id: str, other_id: str) -> Response:
+        left = storage.get(dashboard_id)
+        right = storage.get(other_id)
+        if left is None or right is None:
+            raise _error(404, "找不到要关联的看板。")
+        left_template = _link_template(left, "左侧")
+        right_template = _link_template(right, "右侧")
+        _check_link_scope(left, right)
+        join = joined_series(
+            storage.period_rows(dashboard_id, "current"),
+            storage.period_rows(other_id, "current"),
+            left_metric=left_template.linkable_metric,
+            right_metric=right_template.linkable_metric,
+            left_site=left["site"], right_site=right["site"],
+        )
+        join["left_label"] = self_labels(left_template, left_template.linkable_metric)
+        join["right_label"] = self_labels(right_template, right_template.linkable_metric)
+        body = joined_csv(join, left["name"], right["name"])
+        return _csv_response(body, f"{left['name']}-{right['name']}-联动.csv")
 
     @app.post("/api/dashboards/{dashboard_id}/entities")
     def list_entities(dashboard_id: str, query: EntityQuery | None = None) -> dict:

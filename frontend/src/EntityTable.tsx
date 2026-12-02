@@ -65,6 +65,8 @@ export function EntityTable({ dashboardId, specs, entityLabel, onProduct, versio
   const [direction, setDirection] = useState<'asc' | 'desc'>('desc')
   const [offset, setOffset] = useState(0)
   const [reload, setReload] = useState(0)
+  const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState<Error>()
   const searchId = useId()
   const sortId = useId()
   const primary = specs.find(spec => spec.key === metric) ?? specs[0]
@@ -86,6 +88,20 @@ export function EntityTable({ dashboardId, specs, entityLabel, onProduct, versio
       .catch(problem => { if (active) setError(problem instanceof Error ? problem : new Error('无法读取明细。')) })
     return () => { active = false }
   }, [dashboardId, search, filter, sort, direction, offset, reload, version, primary?.key])
+
+  async function exportAll() {
+    setExporting(true)
+    setExportError(undefined)
+    try {
+      await api.exportComparison(dashboardId, {
+        search, presence: filter, sort, direction, metric: primary?.key,
+      })
+    } catch (problem) {
+      setExportError(problem instanceof Error ? problem : new Error('无法导出文件。'))
+    } finally {
+      setExporting(false)
+    }
+  }
 
   const total = page?.total ?? 0
   const pageCount = Math.max(1, Math.ceil(total / pageSize))
@@ -114,7 +130,11 @@ export function EntityTable({ dashboardId, specs, entityLabel, onProduct, versio
       <button className="button" onClick={() => { setDirection(value => value === 'desc' ? 'asc' : 'desc'); setOffset(0) }}>
         {direction === 'desc' ? '从高到低 ↓' : '从低到高 ↑'}
       </button>
+      <button className="button" disabled={exporting || total === 0} onClick={() => void exportAll()}>
+        {exporting ? '正在导出…' : '导出 CSV'}
+      </button>
     </div>
+    {exportError && <ErrorNotice error={exportError} />}
     {error ? <ErrorNotice error={error} /> : page === undefined
       ? <p className="table-note" role="status">正在读取明细…</p>
       : page.items.length === 0

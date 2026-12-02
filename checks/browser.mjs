@@ -158,6 +158,34 @@ try {
   };
   await assertConfig();
 
+  // Export the filtered comparison and check the file against the dashboard.
+  await page.getByRole('navigation').getByRole('link', { name: '分析看板', exact: true }).click();
+  await page.getByRole('heading', { name: '重命名核对', exact: true }).waitFor();
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: '导出 CSV' }).click(),
+  ]);
+  assert.match(download.suggestedFilename(), /\.csv$/);
+  const exportPath = await download.path();
+  const exported = await readFile(exportPath, 'utf8');
+  const exportedLines = exported.replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+  assert.equal(exportedLines.length, 1 + 8, 'export must cover every entity, not just the page');
+  assert.ok(exportedLines[0].includes('本期销售额'), 'export header must name the metrics');
+  assert.ok(exportedLines[1].includes('-474.30'), 'the largest decline must match the dashboard');
+  const detailRows = page.locator('.entity-controls').locator('xpath=ancestor::section[1]').locator('tbody tr');
+  const waitForRows = async (count) => {
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      if (await detailRows.count() === count) return;
+      await delay(100);
+    }
+    assert.equal(await detailRows.count(), count, 'detail table row count did not settle');
+  };
+  await page.getByRole('searchbox').fill('餐垫');
+  await waitForRows(1);
+  assert.ok((await detailRows.first().innerText()).includes('B0DEMO1003'), 'search must narrow the table');
+  await page.getByRole('searchbox').fill('');
+  await waitForRows(8);
+
   await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
   await page.getByLabel('报表模板').selectOption({ label: '亚马逊美国站广告活动周报' });
   await page.getByRole('button', { name: /使用(?:示例|模拟)数据/ }).click();

@@ -4,6 +4,7 @@ import type { AnalysisSummary, ChartConfig, Comparison, Dashboard, DashboardConf
 import { api } from './api'
 import { ChangeChart, CompareChart, CompositionChart, DualAxisChart, TrendChart } from './Charts'
 import { EntityTable } from './EntityTable'
+import { ErrorNotice } from './ImportFlow'
 import { changeTone, metricText, periodText, presenceText, productName, ratioText, relativeText, signedText, specOf } from './format'
 
 type ReportProps = { report: Dashboard; onProduct: (entity: string) => void }
@@ -235,6 +236,20 @@ export function Linked({ joined, onBack, onUnlink }: {
   const entityId = useId()
   const [entity, setEntity] = useState(join.entities[0] ?? '')
   const [page, setPage] = useState(0)
+  const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState<Error>()
+
+  async function exportJoin() {
+    setExporting(true)
+    setExportError(undefined)
+    try {
+      await api.exportJoined(left.id, right.id)
+    } catch (problem) {
+      setExportError(problem instanceof Error ? problem : new Error('无法导出文件。'))
+    } finally {
+      setExporting(false)
+    }
+  }
   const points = join.pairs[entity] ?? []
   const pageSize = 50
   const pageCount = Math.ceil(points.length / pageSize)
@@ -303,9 +318,13 @@ export function Linked({ joined, onBack, onUnlink }: {
         <button className="button" disabled={page + 1 >= pageCount} onClick={() => setPage(page + 1)}>下一页</button>
       </div>}
     </section>
-    {onUnlink && <div className="title-actions">
-      <button className="button" onClick={onUnlink}>解除关联</button>
-    </div>}
+    <div className="title-actions">
+      <button className="button" disabled={exporting} onClick={() => void exportJoin()}>
+        {exporting ? '正在导出…' : '导出联动明细 CSV'}
+      </button>
+      {onUnlink && <button className="button" onClick={onUnlink}>解除关联</button>}
+    </div>
+    {exportError && <ErrorNotice error={exportError} />}
   </>
 }
 
