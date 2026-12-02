@@ -11,8 +11,7 @@
 *.tsv
 *.xlsx
 *.xls
-!samples/amazon-us-current.csv
-!samples/amazon-us-previous.csv
+!samples/*.csv
 
 # Credentials and local settings
 .env
