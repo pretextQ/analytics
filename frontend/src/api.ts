@@ -62,6 +62,21 @@ export type TemplateInfo = {
   fields: { key: string; label: string; required: boolean; header: string }[]
 }
 
+export type LinkSummary = { id: string; dashboard_id: string; name: string; template: string }
+export type Joined = {
+  left: Dashboard
+  right: Dashboard
+  join: {
+    entities: string[]
+    days: string[]
+    pairs: Record<string, { day: string; sales: number | null; inventory: number | null }[]>
+    matched: number
+    sales_only: number
+    inventory_only: number
+    primary: string
+  }
+}
+
 type Issue = { period?: string; row?: number; field?: string; message: string }
 
 export class ApiError extends Error {
@@ -104,5 +119,14 @@ export const api = {
   ),
   rename: (id: string, name: string) => request<Dashboard>(
     '/dashboards/' + encodeURIComponent(id), json('PATCH', { name }),
+  ),
+  links: (id: string) => request<{ links: LinkSummary[] }>('/dashboards/' + encodeURIComponent(id) + '/links'),
+  link: (id: string, other: string) => request<{ id: string }>(
+    '/dashboards/' + encodeURIComponent(id) + '/links', json('POST', { dashboard_id: other }),
+  ),
+  unlink: (linkId: string) => fetch('/api/links/' + encodeURIComponent(linkId), { method: 'DELETE' })
+    .then(response => { if (!response.ok) throw new ApiError('无法解除关联。') }),
+  joined: (id: string, other: string) => request<Joined>(
+    '/dashboards/' + encodeURIComponent(id) + '/joined/' + encodeURIComponent(other),
   ),
 }

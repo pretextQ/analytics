@@ -99,6 +99,7 @@ class AnalysisTests(TestCase):
                 Field("a", "A", True, ("a",)),
                 Field("title", "标题", False, ("title",)),
                 Field("parent_asin", "父级", False, ("parent",)),
+                Field("currency", "币种", False, ("currency",)),
             ),
             metrics=(MetricSpec("a", "A", "count"),),
             ratios=(),

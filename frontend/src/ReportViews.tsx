@@ -1,7 +1,7 @@
 import { useId } from 'react'
 import type { ReactNode } from 'react'
-import type { ChartConfig, Comparison, Dashboard, DashboardConfig, MetricSpec, Product } from './api'
-import { ChangeChart, CompareChart, CompositionChart, TrendChart } from './Charts'
+import type { ChartConfig, Comparison, Dashboard, DashboardConfig, Joined, MetricSpec, Product } from './api'
+import { ChangeChart, CompareChart, CompositionChart, DualAxisChart, TrendChart } from './Charts'
 import { changeTone, metricText, periodText, presenceText, productName, ratioText, relativeText, signedText, specOf } from './format'
 
 type ReportProps = { report: Dashboard; onProduct: (asin: string) => void }
@@ -124,11 +124,12 @@ function Findings({ declines, onProduct, spec }: {
   </div>
 }
 
-export function Overview({ report, onProduct, importLink, savedSelector, onRename, notice }: ReportProps & {
+export function Overview({ report, onProduct, importLink, savedSelector, onRename, notice, linksPanel }: ReportProps & {
   importLink: ReactNode
   savedSelector: ReactNode
   onRename: (name: string) => void
   notice?: ReactNode
+  linksPanel?: ReactNode
 }) {
   const nameId = useId()
   const primary = report.metrics[0]
@@ -176,6 +177,7 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
       </section>
     </div>
     <Findings declines={report.analysis.declines} onProduct={onProduct} spec={primary} />
+    {linksPanel}
     <section className="card">
       <h2>{entityLabel} 明细</h2><p>按{entityLabel}对齐，共 {report.analysis.products.length} 个{entityLabel}。选择后查看两期完整指标。</p>
       <ProductTable products={report.analysis.products} onProduct={onProduct} specs={report.metrics} />
@@ -230,6 +232,66 @@ export function ProductDetail({ report, product, backLink }: { report: Dashboard
         <div><dt>本期</dt><dd>{report.periods.current.filename}</dd></div>
       </dl>
     </section>
+  </>
+}
+
+export function Linked({ joined, onBack, onUnlink }: {
+  joined: Joined
+  onBack: ReactNode
+  onUnlink: () => void
+}) {
+  const { left, right, join } = joined
+  const salesSpec = specOf(left.metrics, join.primary)
+  const inventorySpec = right.metrics.find(spec => spec.key === 'available')
+  return <>
+    <header className="page-title">
+      <div><h1>{left.name} · {right.name}</h1>
+        <p>按子 ASIN 与日期关联两份每日明细，共 {join.matched} 个匹配点。</p></div>
+      {onBack}
+    </header>
+    <div className="report-pills">
+      <span className="chip positive">{left.entity.label} · {join.entities.length} 个</span>
+      <span className="chip">{join.days.length} 天</span>
+      <span className="chip">{salesSpec?.label ?? '销售'} × {inventorySpec?.label ?? '库存'}</span>
+    </div>
+    {(join.sales_only > 0 || join.inventory_only > 0) && <section className="notice" aria-label="关联提示">
+      <strong>关联提示</strong>
+      <ul>
+        {join.sales_only > 0 && <li>有 {join.sales_only} 个日期点只有销售数据，没有对应库存。</li>}
+        {join.inventory_only > 0 && <li>有 {join.inventory_only} 个日期点只有库存数据，没有对应销售。</li>}
+      </ul>
+    </section>}
+    <section className="card chart-card">
+      <h2>销售与库存联动</h2>
+      <p>左轴为{salesSpec?.label ?? '销售'}，右轴为{inventorySpec?.label ?? '库存'}，按日对齐。</p>
+      {join.entities.map(entity => <div key={entity}>
+        <h3>{entity}</h3>
+        <DualAxisChart days={join.days}
+          sales={join.pairs[entity].map(point => point.sales)}
+          inventory={join.pairs[entity].map(point => point.inventory)}
+          salesSpec={salesSpec} inventorySpec={inventorySpec}
+          label={entity + '的销售与库存联动折线图'} />
+      </div>)}
+    </section>
+    <section className="card">
+      <h2>关联明细</h2>
+      <div className="table-wrap">
+        <table>
+          <thead><tr><th scope="col">商品</th><th scope="col">日期</th>
+            <th scope="col" className="number">{salesSpec?.label ?? '销售'}</th>
+            <th scope="col" className="number">{inventorySpec?.label ?? '库存'}</th></tr></thead>
+          <tbody>{join.entities.flatMap(entity => join.pairs[entity].map(point => <tr key={entity + point.day}>
+            <th scope="row">{entity}</th>
+            <td>{point.day}</td>
+            <td className="number">{metricText(salesSpec, point.sales)}</td>
+            <td className="number">{metricText(inventorySpec, point.inventory)}</td>
+          </tr>))}</tbody>
+        </table>
+      </div>
+    </section>
+    <div className="title-actions">
+      <button className="button" onClick={onUnlink}>解除关联</button>
+    </div>
   </>
 }
 

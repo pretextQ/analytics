@@ -1,16 +1,16 @@
 import { useEffect, useState } from 'react'
-import type { ChartConfig, Dashboard, DashboardSummary } from './api'
+import type { ChartConfig, Dashboard, DashboardSummary, Joined, LinkSummary } from './api'
 import { api } from './api'
 import { ErrorNotice, ImportFlow } from './ImportFlow'
-import { Explore, Overview, ProductDetail } from './ReportViews'
+import { Explore, Linked, Overview, ProductDetail } from './ReportViews'
 
-type Page = 'dashboard' | 'import' | 'explore' | 'product'
+type Page = 'dashboard' | 'import' | 'explore' | 'product' | 'linked'
 const nav = [
   { page: 'dashboard', label: '分析看板' },
   { page: 'import', label: '导入 CSV' },
   { page: 'explore', label: '数据探索' },
 ] as const
-const pageLabels = { dashboard: '分析看板', import: '导入 CSV', explore: '数据探索', product: '商品详情' }
+const pageLabels = { dashboard: '分析看板', import: '导入 CSV', explore: '数据探索', product: '商品详情', linked: '报表关联' }
 
 function url(page: Page, id?: string, asin?: string) {
   return '#/' + [page, id, asin].filter(Boolean).map(value => encodeURIComponent(value!)).join('/')
@@ -18,7 +18,7 @@ function url(page: Page, id?: string, asin?: string) {
 
 function readRoute(): { page: Page; id?: string; asin?: string } {
   const [page, id, asin] = window.location.hash.slice(2).split('/')
-  if (page === 'import' || page === 'explore' || page === 'product' || page === 'dashboard') {
+  if (page === 'import' || page === 'explore' || page === 'product' || page === 'dashboard' || page === 'linked') {
     try {
       return { page, id: id && decodeURIComponent(id), asin: asin && decodeURIComponent(asin) }
     } catch {
@@ -40,6 +40,9 @@ export function App() {
   const [reportError, setReportError] = useState<Error>()
   const [configError, setConfigError] = useState<Error>()
   const [renameError, setRenameError] = useState<Error>()
+  const [links, setLinks] = useState<LinkSummary[]>()
+  const [joined, setJoined] = useState<Joined>()
+  const [linkError, setLinkError] = useState<Error>()
   const [savingConfig, setSavingConfig] = useState(false)
   const [retry, setRetry] = useState(0)
   const selectedId = route.id || saved?.[0]?.id
@@ -72,10 +75,56 @@ export function App() {
     return () => { active = false }
   }, [selectedId, report?.id, route.page, retry])
 
+  useEffect(() => {
+    setLinks(undefined)
+    if (!selectedId || route.page === 'import') return
+    void refreshLinks(selectedId)
+  }, [selectedId, route.page])
+
+  useEffect(() => {
+    if (route.page !== 'linked' || !selectedId || !route.asin) { setJoined(undefined); return }
+    let active = true
+    api.joined(selectedId, route.asin)
+      .then(value => { if (active) setJoined(value) })
+      .catch(error => { if (active) setLinkError(asError(error)) })
+    return () => { active = false }
+  }, [route.page, selectedId, route.asin])
+
   function onSave(value: Dashboard) {
     setReport(value)
     setSaved(current => [value, ...(current ?? [])])
     window.location.hash = url('dashboard', value.id)
+  }
+
+  async function refreshLinks(id: string) {
+    try {
+      setLinks((await api.links(id)).links)
+    } catch {
+      setLinks([])
+    }
+  }
+
+  async function openJoined(otherId: string) {
+    if (!selected) return
+    setLinkError(undefined)
+    try {
+      setJoined(await api.joined(selected.id, otherId))
+      window.location.hash = url('linked', selected.id, otherId)
+    } catch (error) {
+      setLinkError(asError(error))
+    }
+  }
+
+  async function unlink(linkId: string) {
+    setLinkError(undefined)
+    try {
+      await api.unlink(linkId)
+      setJoined(undefined)
+      if (selectedId) await refreshLinks(selectedId)
+      if (selectedId) window.location.hash = url('dashboard', selectedId)
+    } catch (error) {
+      setLinkError(asError(error))
+    }
   }
 
   async function rename(name: string) {
@@ -146,7 +195,10 @@ export function App() {
             <a className="button" href={url('dashboard')}>打开最近看板</a>
           </div>
         </> : selected ? (
-          page === 'explore' ? <Explore report={selected} onProduct={onProduct}
+          page === 'linked' ? (joined ? <Linked joined={joined} onBack={dashboardLink}
+            onUnlink={() => { const match = links?.find(item => item.dashboard_id === joined.right.id || item.dashboard_id === joined.left.id); if (match) void unlink(match.id) }} />
+            : <section className="card" role="status">正在关联看板…</section>)
+          : page === 'explore' ? <Explore report={selected} onProduct={onProduct}
             onConfig={config => void configure(config)} busy={savingConfig}
             notice={configError && <ErrorNotice error={configError} />} />
           : page === 'product' ? (product ? <ProductDetail report={selected} product={product} backLink={dashboardLink} />
@@ -154,6 +206,30 @@ export function App() {
           : <Overview report={selected} onProduct={onProduct} importLink={importLink}
             onRename={name => void rename(name)}
             notice={renameError && <ErrorNotice error={renameError} />}
+            linksPanel={selected.analysis.timeseries?.available && <>
+              {linkError && <ErrorNotice error={linkError} />}
+              <section className="card">
+                <h2>关联其他看板</h2>
+                <p>按{selected.entity.label}与日期把两份每日明细关联，查看销售与库存的联动趋势。</p>
+                {links && links.length > 0 ? <ul className="loss-list">
+                  {links.map(item => <li key={item.id}>
+                    <button className="text-link" onClick={() => void openJoined(item.dashboard_id)}>{item.name}</button>
+                  </li>)}
+                </ul> : <p className="table-note">还没有关联的看板。</p>}
+                <div className="title-actions">
+                  {(saved ?? []).filter(item => item.id !== selected.id
+                    && !links?.some(link => link.dashboard_id === item.id))
+                    .map(item => <button key={item.id} className="button"
+                      onClick={() => void (async () => {
+                        try {
+                          await api.link(selected.id, item.id)
+                          await refreshLinks(selected.id)
+                          await openJoined(item.id)
+                        } catch (error) { setLinkError(asError(error)) }
+                      })()}>关联「{item.name}」</button>)}
+                </div>
+              </section>
+            </>}
             savedSelector={saved && saved.length > 1 && <select aria-label="切换已保存的看板"
               value={selected.id} onChange={event => { window.location.hash = url('dashboard', event.target.value) }}>
               {saved.map(item => <option value={item.id} key={item.id}>

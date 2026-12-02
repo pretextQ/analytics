@@ -312,6 +312,71 @@ class ReportApiTests(TestCase):
         errors = response.json()["detail"]["errors"]
         self.assertTrue(any("重复" in error["message"] for error in errors))
 
+    def save_demo(self, template: str, name: str) -> dict:
+        preview = self.client.post(f"/api/preview/demo?template={template}").json()
+        response = self.client.post("/api/dashboards", json={
+            "preview_id": preview["preview_id"], "name": name,
+        })
+        self.assertEqual(response.status_code, 201, response.text)
+        return response.json()
+
+    def test_daily_sales_and_inventory_can_be_joined_by_day(self):
+        sales = self.save_demo("amazon-us-daily-v1", "每日销售")
+        stock = self.save_demo("amazon-us-inventory-v1", "每日库存")
+
+        created = self.client.post(f"/api/dashboards/{sales['id']}/links", json={"dashboard_id": stock["id"]})
+        self.assertEqual(created.status_code, 201, created.text)
+        link = created.json()
+        self.assertEqual({link["left_id"], link["right_id"]}, {sales["id"], stock["id"]})
+
+        again = self.client.post(f"/api/dashboards/{sales['id']}/links", json={"dashboard_id": stock["id"]})
+        self.assertEqual(again.status_code, 201, again.text)
+        self.assertEqual(again.json()["id"], link["id"], "linking twice should be idempotent")
+
+        joined = self.client.get(f"/api/dashboards/{sales['id']}/joined/{stock['id']}")
+        self.assertEqual(joined.status_code, 200, joined.text)
+        payload = joined.json()
+        self.assertEqual(payload["left"]["id"], sales["id"])
+        self.assertEqual(payload["right"]["id"], stock["id"])
+        data = payload["join"]
+        self.assertEqual(data["entities"], ["B0DEMO1001", "B0DEMO1002", "B0DEMO1003"])
+        self.assertEqual(len(data["days"]), 7)
+        self.assertEqual(data["matched"], 21)
+        self.assertEqual(data["sales_only"], 0)
+        self.assertEqual(data["inventory_only"], 0)
+        first = data["pairs"]["B0DEMO1001"][0]
+        self.assertEqual(first["day"], "2026-11-23")
+        self.assertEqual(first["sales"], 19437)
+        self.assertEqual(first["inventory"], 820)
+
+        listed = self.client.get(f"/api/dashboards/{stock['id']}/links").json()["links"]
+        self.assertEqual([item["dashboard_id"] for item in listed], [sales["id"]])
+        self.assertEqual(listed[0]["template"], "amazon-us-daily-v1")
+
+        removed = self.client.delete(f"/api/links/{link['id']}")
+        self.assertEqual(removed.status_code, 204)
+        self.assertEqual(self.client.get(f"/api/dashboards/{stock['id']}/links").json()["links"], [])
+        self.assertEqual(self.client.delete(f"/api/links/{link['id']}").status_code, 404)
+
+    def test_joined_view_rejects_period_granularity(self):
+        daily = self.save_demo("amazon-us-daily-v1", "每日销售")
+        weekly = self.save_demo("amazon-us-sales-traffic-v1", "周报")
+        response = self.client.get(f"/api/dashboards/{daily['id']}/joined/{weekly['id']}")
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertIn("按日明细", response.json()["detail"]["message"])
+
+    def test_link_rejects_self_and_missing_dashboards(self):
+        daily = self.save_demo("amazon-us-daily-v1", "每日销售")
+        self.assertEqual(
+            self.client.post(f"/api/dashboards/{daily['id']}/links", json={"dashboard_id": daily["id"]}).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/dashboards/{daily['id']}/links", json={"dashboard_id": "missing"}).status_code,
+            404,
+        )
+        self.assertEqual(self.client.get("/api/dashboards/missing/links").status_code, 404)
+
     def test_demo_is_explicit_and_has_expected_rows(self):
         response = self.client.post("/api/preview/demo")
         self.assertEqual(response.status_code, 200, response.text)

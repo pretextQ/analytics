@@ -180,6 +180,21 @@ try {
   await page.locator('[data-chart-label="按日期的销售额趋势折线图"]').waitFor();
   assert.equal((await saved()).length, 3, 'daily dashboard was not saved');
 
+  await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
+  await page.getByLabel('报表模板').selectOption({ label: '亚马逊美国站每日库存' });
+  await page.getByRole('button', { name: /使用(?:示例|模拟)数据/ }).click();
+  await page.getByText(/amazon-inventory-current\.csv/).first().waitFor();
+  await page.getByRole('button', { name: /保存.*(?:看板|报表)|生成看板/ }).click();
+  await page.getByRole('heading', { name: /^亚马逊美国站每日库存/ }).waitFor();
+  assert.equal((await saved()).length, 4, 'inventory dashboard was not saved');
+
+  const linkButton = page.getByRole('button', { name: /^关联「亚马逊美国站每日明细/ });
+  await linkButton.click();
+  await page.getByRole('heading', { name: /报表关联|·/ }).first().waitFor();
+  await page.getByText(/销售与库存联动/).waitFor();
+  await page.locator('[data-chart-label$="的销售与库存联动折线图"]').first().waitFor();
+  await page.getByText(/共 21 个匹配点/).waitFor();
+
   const usBoard = boards[0].id;
   await page.evaluate((id) => { window.location.hash = '#/dashboard/' + id }, usBoard);
   await page.getByRole('heading', { name: '重命名核对', exact: true }).waitFor();

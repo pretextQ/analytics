@@ -5,6 +5,7 @@ import os
 from datetime import date, timezone
 from pathlib import Path
 from threading import RLock
+from uuid import uuid4
 
 import duckdb
 
@@ -50,6 +51,13 @@ CREATE TABLE IF NOT EXISTS report_entities (
     title VARCHAR NOT NULL,
     parent VARCHAR NOT NULL,
     PRIMARY KEY (dashboard_id, period, entity, day)
+);
+CREATE TABLE IF NOT EXISTS dashboard_links (
+    id VARCHAR PRIMARY KEY,
+    left_id VARCHAR NOT NULL,
+    right_id VARCHAR NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (left_id, right_id)
 );
 CREATE TABLE IF NOT EXISTS report_metrics (
     dashboard_id VARCHAR NOT NULL,
@@ -272,6 +280,83 @@ class DashboardStore:
                     connection.execute("COMMIT")
                     saved = self._load(connection, dashboard_id)
         return self._view(saved)
+
+    def period_rows(self, dashboard_id: str, period: str) -> list[ProductRow]:
+        with self._lock:
+            if not self.path.exists():
+                return []
+            with duckdb.connect(str(self.path)) as connection:
+                self._prepare(connection)
+                saved = self._load(connection, dashboard_id)
+        if saved is None:
+            return []
+        _, report, _ = saved
+        chosen = report.current if period == "current" else report.previous
+        return list(chosen.rows)
+
+    def link(self, left_id: str, right_id: str) -> dict | None:
+        if left_id == right_id:
+            raise ValueError("不能关联同一张看板。")
+        with self._lock:
+            if not self.path.exists():
+                return None
+            with duckdb.connect(str(self.path)) as connection:
+                self._prepare(connection)
+                existing = connection.execute(
+                    "SELECT id FROM dashboard_links WHERE (left_id = ? AND right_id = ?) OR (left_id = ? AND right_id = ?)",
+                    [left_id, right_id, right_id, left_id],
+                ).fetchone()
+                if existing is not None:
+                    return {"id": existing[0], "left_id": left_id, "right_id": right_id}
+                link_id = uuid4().hex
+                connection.execute(
+                    "INSERT INTO dashboard_links (id, left_id, right_id) VALUES (?, ?, ?)",
+                    [link_id, left_id, right_id],
+                )
+        return {"id": link_id, "left_id": left_id, "right_id": right_id}
+
+    def links(self, dashboard_id: str) -> list[dict]:
+        with self._lock:
+            if not self.path.exists():
+                return []
+            with duckdb.connect(str(self.path)) as connection:
+                self._prepare(connection)
+                rows = connection.execute(
+                    """
+                    SELECT l.id, l.left_id, l.right_id,
+                           COALESCE(ld.name, ''), COALESCE(rd.name, ''),
+                           COALESCE(ld.template, ''), COALESCE(rd.template, '')
+                    FROM dashboard_links l
+                    LEFT JOIN dashboards ld ON ld.id = l.left_id
+                    LEFT JOIN dashboards rd ON rd.id = l.right_id
+                    WHERE l.left_id = ? OR l.right_id = ?
+                    """,
+                    [dashboard_id, dashboard_id],
+                ).fetchall()
+        links = []
+        for link_id, left_id, right_id, left_name, right_name, left_template, right_template in rows:
+            other_id = right_id if left_id == dashboard_id else left_id
+            links.append({
+                "id": link_id,
+                "dashboard_id": other_id,
+                "name": right_name if left_id == dashboard_id else left_name,
+                "template": right_template if left_id == dashboard_id else left_template,
+            })
+        return links
+
+    def unlink(self, link_id: str) -> bool:
+        with self._lock:
+            if not self.path.exists():
+                return False
+            with duckdb.connect(str(self.path)) as connection:
+                self._prepare(connection)
+                exists = connection.execute(
+                    "SELECT 1 FROM dashboard_links WHERE id = ?", [link_id]
+                ).fetchone()
+                if exists is None:
+                    return False
+                connection.execute("DELETE FROM dashboard_links WHERE id = ?", [link_id])
+        return True
 
     def update(self, dashboard_id: str, *, name: str | None = None, updates: dict | None = None) -> dict | None:
         with self._lock:

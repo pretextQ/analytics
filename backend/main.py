@@ -11,10 +11,10 @@ from uuid import uuid4
 import duckdb
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from .analysis import default_config, dashboard_view
+from .analysis import default_config, dashboard_view, joined_series
 from .models import Report
 from .reports import (
     MAX_FILE_BYTES, TEMPLATES, PeriodInput, ReportTemplate, ReportValidationError,
@@ -58,6 +58,11 @@ class ChartConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     explore_metric: str | None = Field(default=None, max_length=64)
     explore_chart: Literal["bar", "pie"] | None = None
+
+
+class LinkPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    dashboard_id: str = Field(min_length=1, max_length=64)
 
 
 class DashboardUpdate(ChartConfig):
@@ -240,6 +245,48 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
         if dashboard is None:
             raise _error(404, "找不到所选看板。")
         return dashboard
+
+    @app.get("/api/dashboards/{dashboard_id}/links")
+    def list_links(dashboard_id: str) -> dict:
+        if storage.get(dashboard_id) is None:
+            raise _error(404, "找不到所选看板。")
+        return {"links": storage.links(dashboard_id)}
+
+    @app.post("/api/dashboards/{dashboard_id}/links", status_code=201)
+    def create_link(dashboard_id: str, payload: LinkPayload) -> dict:
+        left = storage.get(dashboard_id)
+        right = storage.get(payload.dashboard_id)
+        if left is None or right is None:
+            raise _error(404, "找不到要关联的看板。")
+        try:
+            link = storage.link(dashboard_id, payload.dashboard_id)
+        except ValueError as error:
+            raise _error(422, str(error)) from None
+        if link is None:
+            raise _error(404, "找不到要关联的看板。")
+        return link
+
+    @app.delete("/api/links/{link_id}", status_code=204)
+    def delete_link(link_id: str) -> Response:
+        if not storage.unlink(link_id):
+            raise _error(404, "找不到该关联。")
+        return Response(status_code=204)
+
+    @app.get("/api/dashboards/{dashboard_id}/joined/{other_id}")
+    def joined_view(dashboard_id: str, other_id: str) -> dict:
+        left = storage.get(dashboard_id)
+        right = storage.get(other_id)
+        if left is None or right is None:
+            raise _error(404, "找不到要关联的看板。")
+        for label, view in (("左侧", left), ("右侧", right)):
+            if not view["analysis"]["timeseries"]["available"]:
+                raise _error(422, f"{label}看板不是按日明细，无法按日期关联。")
+        join = joined_series(
+            storage.period_rows(dashboard_id, "current"),
+            storage.period_rows(other_id, "current"),
+            primary=left["analysis"]["primary_metric"],
+        )
+        return {"left": left, "right": right, "join": join}
 
     @app.patch("/api/dashboards/{dashboard_id}")
     def update_dashboard(dashboard_id: str, payload: DashboardUpdate) -> dict:

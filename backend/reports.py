@@ -72,6 +72,7 @@ class ReportTemplate:
     title_field: str = "title"
     parent_field: str = "parent_asin"
     marketplace_field: str = ""
+    currency_field: str = "currency"
     date_field: str = ""
     quantities: dict[str, set[str]] | None = None
 
@@ -186,10 +187,37 @@ AMAZON_DAILY = ReportTemplate(
     parent_field="",
 )
 
+AMAZON_INVENTORY = ReportTemplate(
+    key="amazon-us-inventory-v1",
+    name="亚马逊美国站每日库存",
+    site="US",
+    currency="USD",
+    entity=EntitySpec("asin", "子 ASIN", r"[A-Z0-9]{10}"),
+    title_field="title",
+    parent_field="",
+    date_field="date",
+    fields=(
+        Field("asin", "子 ASIN", True, ("(Child) ASIN", "Child ASIN", "子 ASIN", "（子）ASIN", "（子 ASIN）")),
+        Field("date", "日期", True, ("Date", "Day", "Report Date", "日期")),
+        Field("available", "可售库存", True, ("Available", "Available Quantity", "可售库存", "可用库存")),
+        Field("inbound", "在途库存", True, ("Inbound", "Inbound Quantity", "在途库存", "入库中")),
+        Field("title", "商品名称", False, ("Title", "Product Title", "商品名称", "标题")),
+        Field("site", "站点", False, ("Marketplace", "Marketplace ID", "站点", "商城")),
+    ),
+    metrics=(
+        MetricSpec("available", "可售库存", "count", "按日记录的可售库存件数。"),
+        MetricSpec("inbound", "在途库存", "count", "按日记录的入库在途件数。"),
+    ),
+    ratios=(),
+    diagnostics=None,
+    currency_field="",
+)
+
 TEMPLATES: dict[str, ReportTemplate] = {
     AMAZON_US.key: AMAZON_US,
     AMAZON_ADS.key: AMAZON_ADS,
     AMAZON_DAILY.key: AMAZON_DAILY,
+    AMAZON_INVENTORY.key: AMAZON_INVENTORY,
 }
 
 
@@ -374,7 +402,10 @@ def _check_template(template: ReportTemplate) -> None:
     unknown = [spec.key for spec in template.metrics if spec.key not in field_keys]
     if unknown:
         raise ValueError(f"Template {template.key} declares metrics without matching fields: {', '.join(unknown)}")
-    referenced = {template.entity.key, template.title_field, template.parent_field, template.marketplace_field}
+    referenced = {
+        template.entity.key, template.title_field, template.parent_field,
+        template.marketplace_field, template.currency_field,
+    }
     missing = sorted(item for item in referenced if item and item not in field_keys)
     if missing:
         raise ValueError(f"Template {template.key} references undeclared fields: {', '.join(missing)}")
@@ -437,8 +468,9 @@ def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) ->
         if template.marketplace_field and getattr(record, template.marketplace_field, ""):
             if _header_key(getattr(record, template.marketplace_field)) not in template.markets():
                 errors.append(issue(period, "此模板只接受美国站报表。", row=row_number, field=field_labels[template.marketplace_field]))
-        if record.currency and _header_key(record.currency) not in template.currencies():
-            errors.append(issue(period, f"两期报表都必须使用 {template.currency}。", row=row_number, field=field_labels["currency"]))
+        if template.currency_field and getattr(record, template.currency_field, ""):
+            if _header_key(getattr(record, template.currency_field)) not in template.currencies():
+                errors.append(issue(period, f"两期报表都必须使用 {template.currency}。", row=row_number, field=field_labels[template.currency_field]))
 
         parsed = {}
         for spec in template.metrics:
@@ -528,6 +560,7 @@ DEMO_FILES = {
     AMAZON_US.key: ("amazon-us-current.csv", "amazon-us-previous.csv"),
     AMAZON_ADS.key: ("amazon-ads-current.csv", "amazon-ads-previous.csv"),
     AMAZON_DAILY.key: ("amazon-daily-current.csv", "amazon-daily-previous.csv"),
+    AMAZON_INVENTORY.key: ("amazon-inventory-current.csv", "amazon-inventory-previous.csv"),
 }
 DEMO_DATES = ((date(2026, 11, 23), date(2026, 11, 29)), (date(2026, 11, 16), date(2026, 11, 22)))
 

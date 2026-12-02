@@ -193,6 +193,45 @@ def _timeseries(report: Report, template: ReportTemplate) -> dict:
     }
 
 
+def joined_series(
+    sales_rows, inventory_rows, *, entity: str = "asin", primary: str = "sales_cents",
+) -> dict:
+    """Join two daily row sets by (entity, day) and expose paired series.
+
+    Both sides are keyed by the same entity and must share the same day
+    axis; days present on one side only are reported rather than zeroed,
+    because a missing inventory snapshot is not an empty shelf.
+    """
+
+    def index(rows):
+        return {(row.asin, row.day): row.metrics for row in rows if row.day is not None}
+
+    left, right = index(sales_rows), index(inventory_rows)
+    days = sorted({day for _, day in left} | {day for _, day in right})
+    entities = sorted({asin for asin, _ in left} | {asin for asin, _ in right})
+    pairs = {
+        asin: [
+            {
+                "day": day.isoformat(),
+                "sales": left.get((asin, day), {}).get(primary),
+                "inventory": right.get((asin, day), {}).get("available"),
+            }
+            for day in days
+        ]
+        for asin in entities
+    }
+    matched = sum(1 for asin in entities for day in days if (asin, day) in left and (asin, day) in right)
+    return {
+        "entities": entities,
+        "days": [day.isoformat() for day in days],
+        "pairs": pairs,
+        "matched": matched,
+        "sales_only": sum(1 for asin in entities for day in days if (asin, day) in left and (asin, day) not in right),
+        "inventory_only": sum(1 for asin in entities for day in days if (asin, day) not in left and (asin, day) in right),
+        "primary": primary,
+    }
+
+
 def dashboard_summary(report: Report, name: str) -> dict:
     return {
         "name": name,

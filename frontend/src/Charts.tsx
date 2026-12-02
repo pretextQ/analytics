@@ -178,6 +178,39 @@ export function CompareChart({ products, metric, spec, entityLabel, onProduct }:
   return <Chart label={'按' + entityLabel + '对比两期' + (spec?.label ?? metric) + '的条形图'} onProduct={onProduct} option={option} />
 }
 
+export function DualAxisChart({ days, sales, inventory, salesSpec, inventorySpec, label }: {
+  days: string[]
+  sales: (number | null)[]
+  inventory: (number | null)[]
+  salesSpec?: MetricSpec
+  inventorySpec?: MetricSpec
+  label: string
+}) {
+  const option = useMemo<EChartsOption>(() => ({
+    grid: { ...grid, bottom: 26, right: 56 },
+    legend: { bottom: 0, data: [salesSpec?.label ?? '销售', inventorySpec?.label ?? '库存'] },
+    tooltip: { ...tooltip, trigger: 'axis' },
+    xAxis: { type: 'category', boundaryGap: false, data: days,
+      axisLabel: { color: '#5f7067', formatter: (value: string) => value.slice(5) },
+      axisTick: { show: false }, axisLine: { lineStyle: { color: '#dce4dc' } } },
+    yAxis: [
+      { type: 'value', name: salesSpec?.label, nameTextStyle: { color: '#5f7067', fontSize: 11 },
+        axisLabel: { color: '#5f7067', formatter: axisLabel(salesSpec?.kind) },
+        splitLine: { lineStyle: { color: '#e4ebe5' } } },
+      { type: 'value', name: inventorySpec?.label, nameTextStyle: { color: '#8a7a5c', fontSize: 11 },
+        axisLabel: { color: '#8a7a5c' }, splitLine: { show: false } },
+    ],
+    series: [
+      { name: salesSpec?.label ?? '销售', type: 'line', yAxisIndex: 0, smooth: false,
+        symbolSize: 5, lineStyle: { width: 2, color: green }, itemStyle: { color: green }, data: sales },
+      { name: inventorySpec?.label ?? '库存', type: 'line', yAxisIndex: 1, smooth: false,
+        symbolSize: 5, lineStyle: { width: 2, color: '#c4a075', type: 'dashed' },
+        itemStyle: { color: '#c4a075' }, data: inventory },
+    ],
+  }), [days, sales, inventory, salesSpec, inventorySpec])
+  return <Chart label={label} option={option} onProduct={() => {}} />
+}
+
 export function TrendChart({ days, values, spec, previous, onProduct }: {
   days: string[]
   values: (number | null)[]
