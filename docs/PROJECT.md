@@ -308,3 +308,7 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 - `analysis.py` 的 `_diagnostics`：阈值比较用 `Fraction`，注意 `None` 分支。
 - `main.py` 的 `joined_view`：粒度检查在前后两侧都做，错误信息需要能定位是哪一侧。
 - `Charts.tsx`：`useMemo` 依赖数组是否完整，遗漏会导致图表不刷新。
+- `reports.py` 的 `_merge_rows`：只有声明 `rollup_field` 的模板才合并重复的实体／日期。改动合并时机时要确认金额已解析成整数，否则会变成字符串拼接。
+- `analysis.py` 的 `query_entities`：排序键以实体编号结尾，空值排在最后。新增排序字段时保持这两点，否则翻页会出现重复或漏项。
+- `storage.py` 的 `save_batch`／`save_from_batches`：批次按内容指纹去重，看板则复制行。修改其中一侧时确认另一侧的历史数据仍然可读。
+- `export.py` 的 `safe_text`：导出的文本列来自上传文件，新增文本列时要经过它。
