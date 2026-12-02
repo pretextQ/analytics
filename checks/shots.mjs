@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { stat, readdir } from 'node:fs/promises';
+import { stat, readdir, readFile } from 'node:fs/promises';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const require = createRequire(new URL('../frontend/package.json', import.meta.url));
@@ -88,20 +88,49 @@ try {
   await delay(800);
   await page.screenshot({ path: join(images, 'linked.jpg'), fullPage: true, type: 'jpeg', quality: 82 });
 
-  // Report library with both periods stored.
-  await page.goto(web + '/#/import');
-  await page.getByRole('button', { name: /使用(?:示例|模拟)数据/ }).click();
-  await page.getByText('字段已识别').first().waitFor();
-  await page.getByText('存入报表库（可选）').click();
-  await page.getByRole('button', { name: '存入本期报表' }).click();
-  await page.getByRole('button', { name: '本期已存入' }).waitFor();
-  await page.getByRole('button', { name: '存入对照期报表' }).click();
-  await page.getByRole('button', { name: '对照期已存入' }).waitFor();
-  await page.getByRole('navigation').getByRole('link', { name: '报表库', exact: true }).click();
-  await page.getByRole('heading', { name: '用两份报表生成看板' }).waitFor();
-  await delay(400);
-  await page.screenshot({ path: join(images, 'library.jpg'), fullPage: true, type: 'jpeg', quality: 82 });
+  // Six consecutive weekly samples so the library and trend screenshots show a
+  // real series rather than the two demo periods.
+  const weeks = ['2026-10-19', '2026-10-26', '2026-11-02', '2026-11-09', '2026-11-16', '2026-11-23']
+  for (const [index, start] of weeks.entries()) {
+    const end = new Date(Date.parse(start + 'T00:00:00Z') + 6 * 86400000).toISOString().slice(0, 10)
+    const previousStart = new Date(Date.parse(start + 'T00:00:00Z') - 7 * 86400000).toISOString().slice(0, 10)
+    const previousEnd = new Date(Date.parse(start + 'T00:00:00Z') - 86400000).toISOString().slice(0, 10)
+    const form = new FormData()
+    form.set('template', 'amazon-us-sales-traffic-v1')
+    form.set('current_start', start); form.set('current_end', end)
+    form.set('previous_start', previousStart); form.set('previous_end', previousEnd)
+    const body = await readFile(join(root, 'samples', 'amazon-week-' + start + '.csv'))
+    const previousBody = index === 0
+      ? body
+      : await readFile(join(root, 'samples', 'amazon-week-' + weeks[index - 1] + '.csv'))
+    form.set('file_current', new Blob([body], { type: 'text/csv' }), 'amazon-week-' + start + '.csv')
+    form.set('file_previous', new Blob([previousBody], { type: 'text/csv' }), 'amazon-week-' + previousStart + '.csv')
+    const preview = await (await fetch(api + '/api/preview', { method: 'POST', body: form })).json()
+    if (!preview.preview_id) throw new Error('week preview failed: ' + JSON.stringify(preview).slice(0, 300))
+    const stored = await fetch(api + '/api/batches', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preview_id: preview.preview_id, period: 'current' }),
+    })
+    if (!stored.ok) throw new Error('week store failed: ' + (await stored.text()).slice(0, 300))
+  }
 
+  // The batches were written through the API, so reload rather than navigate:
+  // clicking the current page's link does not remount the library.
+  await page.goto(web + '/#/library')
+  await page.reload()
+  await page.getByRole('heading', { name: '多期趋势' }).waitFor()
+  await page.getByRole('heading', { name: /^亚马逊美国站商品周报$/ }).waitFor()
+  await delay(400)
+  await page.screenshot({ path: join(images, 'library.jpg'), fullPage: true, type: 'jpeg', quality: 82 })
+
+  const endPeriod = page.getByLabel('结束周期')
+  const newest = await endPeriod.locator('option', { hasText: '2026-11-23' }).first().getAttribute('value')
+  await endPeriod.selectOption(newest)
+  await page.getByRole('button', { name: '近 4 期' }).click()
+  await page.getByRole('button', { name: '查看趋势' }).click()
+  await page.locator('[data-chart-label="多期趋势折线图"]').locator('canvas').first().waitFor()
+  await delay(800)
+  await page.screenshot({ path: join(images, 'trend.jpg'), fullPage: true, type: 'jpeg', quality: 82 })
   await browser.close();
   console.log('screenshots written to', images);
 } finally {

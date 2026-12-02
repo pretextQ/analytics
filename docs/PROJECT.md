@@ -284,6 +284,8 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 
 - **多期趋势**。`POST /api/batches/trend` 从一个结束周期向前取 4 期或 12 期**连续**报表，逐期给出总量、环比与对比最早一期的变化。趋势只读批次表，不需要先建看板。
 
+`samples/` 中的 `amazon-week-2026-*.csv` 是连续六周的示例周报，由 `checks/make_weeks.py` 生成，用于演示与截图。
+
 验收由 `test_batches.py` 和 `test_trend.py` 覆盖：同一批次支撑两个看板且数值一致、重复导入复用批次、模板与日期不匹配被拒、警告与直接导入相同、重启后仍可用；趋势部分覆盖连续选择、缺期截断、长度变化截断、周期不足、两种对比基期，以及趋势点与两期看板合计一致。浏览器回归会真实走一遍「存入两期 → 报表库生成看板 → 核对合计 → 查看多期趋势」。
 
 #### 多期趋势的取舍
@@ -293,6 +295,10 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 - **两种对比基期**。`previous` 比较相邻周期，适合看周与周的波动；`first` 比较最早一期，适合看 12 周的累计走势。两者都在同一个响应里返回，切换基期不需要重新请求。
 - **趋势值与看板合计同源**。趋势点走 `period_totals`，与两期看板共用 `_total` 和 `_row_metrics`，所以同一周期在趋势里和在看板里是同一个数字；`test_totals_match_the_two_period_dashboard_numbers` 守住这一点。
 - **只比同一模板、站点与币种的批次**。其他模板的批次不会混进候选集，避免把广告花费和销售额放在同一条线上。
+- **同周期更正报表只算一期**。重新上传并更正的报表会产生第二个批次，起点日期相同；趋势按起点日期保留最近确认的一份，避免线上出现两个同日期点。
+- **比率序列化成数字**。比率内部是 `Fraction`，`period_totals` 与 `_comparison` 一样在返回前转成 `float`。这条曾经漏掉，接口返回 `"2/49"` 字符串而看板返回数字，由 `test_ratios_are_floats_like_the_dashboard` 守住。
+
+数值复核不依赖项目自身的聚合代码：`checks/verify_trend.py` 用标准库直接累加 CSV，再逐项比对每期合计、环比、基期变化、极值、比率和截断行为，覆盖 14 个连续周、缺期、长度变化、周期不足与其他模板混入。
 
 ### 9.5 商品级广告联动 ✅ 已完成
 

@@ -254,10 +254,15 @@ def period_totals(period: Period, template: ReportTemplate) -> dict:
 
     Multi-period trends must report the same numbers as the two-period view,
     so both go through `_total` and `_row_metrics` rather than re-implementing
-    the aggregation.
+    the aggregation. Ratios are `Fraction` internally; `_comparison` turns
+    them into floats for JSON, so the same conversion happens here.
     """
 
-    return _row_metrics(_total(period, template), template)
+    totals = _row_metrics(_total(period, template), template)
+    for spec in template.ratios:
+        if totals[spec.key] is not None:
+            totals[spec.key] = float(totals[spec.key])
+    return totals
 
 
 def consecutive_batches(batches: list[dict], end_id: str, count: int) -> tuple[list[dict], list[str]]:
@@ -270,7 +275,16 @@ def consecutive_batches(batches: list[dict], end_id: str, count: int) -> tuple[l
     available.
     """
 
-    ordered = sorted(batches, key=lambda item: _as_date(item["start"]))
+    # A corrected re-upload produces a second batch for the same period. Only
+    # one of them can be a point on the line, so keep the most recent: it is
+    # the one the user last confirmed.
+    newest: dict[date, dict] = {}
+    for item in batches:
+        start = _as_date(item["start"])
+        current = newest.get(start)
+        if current is None or str(item.get("created_at", "")) >= str(current.get("created_at", "")):
+            newest[start] = item
+    ordered = sorted(newest.values(), key=lambda item: _as_date(item["start"]))
     index = next((position for position, item in enumerate(ordered) if item["id"] == end_id), None)
     if index is None:
         raise ValueError("找不到所选报表批次。")

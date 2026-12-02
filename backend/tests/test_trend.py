@@ -137,6 +137,20 @@ class TrendTests(TestCase):
         self.assertEqual(point["totals"]["sales_cents"], totals["sales_cents"])
         self.assertEqual(point["totals"]["units"], totals["units"])
 
+    def test_ratios_are_floats_like_the_dashboard(self):
+        """A trend ratio must serialize as a number, not as a "2/49" string."""
+
+        ids = self.weeks(2)
+        series = self.trend(ids[-1], periods=4, metric="sales_cents")
+        conversion = series["periods"][-1]["totals"]["conversion"]
+        self.assertIsInstance(conversion, float, "ratios must be JSON numbers")
+        self.assertAlmostEqual(
+            conversion,
+            series["periods"][-1]["totals"]["units"]
+            / series["periods"][-1]["totals"]["sessions"],
+            places=12,
+        )
+
     def test_summary_reports_range_and_extremes(self):
         ids = self.weeks(4)
         series = self.trend(ids[-1], periods=4, metric="units")
