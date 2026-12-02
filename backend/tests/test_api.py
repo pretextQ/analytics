@@ -121,7 +121,7 @@ class ReportApiTests(TestCase):
         self.assertEqual(body["analysis"]["totals"]["current"]["sales_cents"], 5000)
         self.assertEqual(body["analysis"]["totals"]["previous"]["sales_cents"], 8000)
         self.assertAlmostEqual(body["analysis"]["totals"]["current"]["conversion"], 4 / 50)
-        self.assertEqual([product["entity"] for product in body["analysis"]["products"]], ["B0LEGACY01"])
+        self.assertEqual(body["analysis"]["summary"]["entities"], 1)
 
         with duckdb.connect(str(legacy)) as connection:
             tables = {item[0] for item in connection.execute(
@@ -272,7 +272,7 @@ class ReportApiTests(TestCase):
         )
         self.assertTrue(ads["metrics"][-1]["ratio"])
         self.assertEqual(ads["config"]["explore_metric"], "spend_cents")
-        campaign = ads["analysis"]["products"][0]["entity"]
+        campaign = ads["analysis"]["summary"]["change_top"][0]["entity"]
         self.assertTrue(campaign.startswith("SP") or campaign.startswith("SB") or campaign.startswith("SD"))
 
         saved = self.client.post("/api/dashboards", json={
@@ -296,7 +296,7 @@ class ReportApiTests(TestCase):
         previous = header + "Brand,20,100,10,100,1\n"
         response = self.preview(current, previous, template="amazon-ads-campaign-v1")
         self.assertEqual(response.status_code, 200, response.text)
-        observations = response.json()["analysis"]["declines"][0]["observations"]
+        observations = response.json()["analysis"]["summary"]["declines"][0]["observations"]
         self.assertIn("广告花费 ÷ 点击量 的比值较上期下滑至少 10%。", observations)
         self.assertFalse(any("广告销售额 ÷ 点击量" in item for item in observations))
 
@@ -494,18 +494,24 @@ class ReportApiTests(TestCase):
         silently kept only the last day while the totals summed every row.
         """
 
-        daily = self.client.post("/api/preview/demo?template=amazon-us-daily-v1").json()["analysis"]
+        preview = self.client.post("/api/preview/demo?template=amazon-us-daily-v1").json()
+        daily = preview["analysis"]
+        rows = self.client.post(
+            f"/api/dashboards/{self.save_demo('amazon-us-daily-v1', '对账')['id']}/entities",
+            json={"limit": 200},
+        ).json()["items"]
         for key in ("sales_cents", "units", "sessions"):
             with self.subTest(metric=key):
                 self.assertEqual(
-                    sum(product["current"][key] for product in daily["products"]),
+                    sum(product["current"][key] for product in rows),
                     daily["totals"]["current"][key],
                 )
                 self.assertEqual(
-                    sum(product["previous"][key] for product in daily["products"]),
+                    sum(product["previous"][key] for product in rows),
                     daily["totals"]["previous"][key],
                 )
         self.assertEqual(daily["totals"]["current"]["sales_cents"], 368007)
+        self.assertEqual(preview["analysis"]["summary"]["entities"], 3)
 
     def test_daily_trend_exposes_both_periods(self):
         daily = self.client.post("/api/preview/demo?template=amazon-us-daily-v1").json()["analysis"]
@@ -562,11 +568,11 @@ class ReportApiTests(TestCase):
         self.assertEqual(body["analysis"]["totals"]["current"]["sales_cents"], 539916)
 
     def test_inventory_totals_use_the_latest_snapshot(self):
-        inventory = self.client.post(
-            "/api/preview/demo?template=amazon-us-inventory-v1",
-        ).json()["analysis"]
+        board = self.save_demo("amazon-us-inventory-v1", "库存合计")
+        inventory = self.client.get(f"/api/dashboards/{board['id']}").json()["analysis"]
+        rows = self.client.post(f"/api/dashboards/{board['id']}/entities", json={"limit": 200}).json()["items"]
         self.assertEqual(
-            sum(product["current"]["available"] for product in inventory["products"]),
+            sum(product["current"]["available"] for product in rows),
             inventory["totals"]["current"]["available"],
         )
         # 7 daily snapshots must not be added together: 1430 is the last day.
@@ -582,7 +588,12 @@ class ReportApiTests(TestCase):
         analysis = preview["analysis"]
         self.assertEqual(analysis["totals"]["current"]["available"], 105)
         self.assertEqual(analysis["timeseries"]["series"]["available"][-1], 5)
-        items = {item["entity"]: item for item in analysis["products"]}
+        saved_board = self.client.post("/api/dashboards", json={"preview_id": preview["preview_id"]}).json()
+        items = {
+            item["entity"]: item for item in self.client.post(
+                f"/api/dashboards/{saved_board['id']}/entities", json={"limit": 200},
+            ).json()["items"]
+        }
         self.assertEqual(items["B0TEST0001"]["snapshot_dates"],
                          {"current": "2026-11-23", "previous": "2026-11-22"})
         self.assertEqual(items["B0TEST0002"]["snapshot_dates"],

@@ -14,7 +14,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from .analysis import default_config, dashboard_view, joined_series
+from .analysis import (
+    _declines, analysis_summary, dashboard_view, default_config, entity_rows,
+    joined_series, primary_metric, query_entities,
+)
 from .models import Report
 from .reports import (
     MAX_FILE_BYTES, TEMPLATES, PeriodInput, ReportTemplate, ReportValidationError,
@@ -72,6 +75,19 @@ class LinkPayload(BaseModel):
 class DashboardUpdate(ChartConfig):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     name: str | None = Field(default=None, min_length=1, max_length=80)
+
+
+class EntityQuery(BaseModel):
+    """Filters for the paged entity detail list."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    search: str = Field(default="", max_length=120)
+    presence: Literal["all", "decline", "current_only", "previous_only"] = "all"
+    sort: Literal["current", "change", "relative", "entity", "title"] = "current"
+    direction: Literal["asc", "desc"] = "desc"
+    metric: str | None = Field(default=None, max_length=64)
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=50, ge=1, le=200)
 
 
 class SavePayload(BaseModel):
@@ -228,6 +244,49 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
         if dashboard is None:
             raise _error(404, "找不到所选看板。")
         return dashboard
+
+    @app.post("/api/dashboards/{dashboard_id}/summary")
+    def dashboard_summary_for(dashboard_id: str, query: EntityQuery | None = None) -> dict:
+        """Chart and attribution rows for one metric, without the entity list."""
+
+        saved = storage.get(dashboard_id)
+        if saved is None:
+            raise _error(404, "找不到所选看板。")
+        template = template_for(saved["template"])
+        report = storage.report(dashboard_id)
+        query = query or EntityQuery()
+        metric = query.metric or primary_metric(template)
+        if metric not in template.metric_keys and metric not in {spec.key for spec in template.ratios}:
+            raise _error(422, "请选择该模板支持的指标。")
+        rows = entity_rows(report, template)
+        summary = analysis_summary(rows, _declines(rows, primary_metric(template)), metric)
+        summary["entities"] = len(rows)
+        summary["metric"] = metric
+        summary["decline_count"] = len(_declines(rows, metric))
+        summary["decline_loss"] = sum(
+            abs((row["changes"].get(metric) or {}).get("absolute") or 0)
+            for row in _declines(rows, metric)
+        )
+        return summary
+
+    @app.post("/api/dashboards/{dashboard_id}/entities")
+    def list_entities(dashboard_id: str, query: EntityQuery | None = None) -> dict:
+        """Page the entity detail list without loading every row into the browser."""
+
+        saved = storage.get(dashboard_id)
+        if saved is None:
+            raise _error(404, "找不到所选看板。")
+        template = template_for(saved["template"])
+        query = query or EntityQuery()
+        try:
+            return query_entities(
+                storage.report(dashboard_id), template,
+                search=query.search, presence=query.presence, sort=query.sort,
+                direction=query.direction, metric=query.metric,
+                offset=query.offset, limit=query.limit,
+            )
+        except ValueError as error:
+            raise _error(422, f"无法读取明细：{error}。") from None
 
     @app.post("/api/dashboards", status_code=201)
     def save_dashboard(payload: SavePayload) -> dict:

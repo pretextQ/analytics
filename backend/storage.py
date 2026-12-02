@@ -307,6 +307,17 @@ class DashboardStore:
                     saved = self._load(connection, dashboard_id)
         return self._view(saved)
 
+    def report(self, dashboard_id: str) -> Report | None:
+        """Load the stored report without computing the dashboard view."""
+
+        with self._lock:
+            if not self.path.exists():
+                return None
+            with duckdb.connect(str(self.path)) as connection:
+                self._prepare(connection)
+                saved = self._load(connection, dashboard_id)
+        return saved[1] if saved is not None else None
+
     def period_rows(self, dashboard_id: str, period: str) -> list[ProductRow]:
         with self._lock:
             if not self.path.exists():

@@ -101,6 +101,13 @@ dl, dd { margin: 0; }
 .text-link { display: inline; border: 0; padding: 0; background: none; color: #245b47; font-weight: 700; font-size: inherit; text-align: left; }
 .text-link:hover { text-decoration: underline; }
 .findings-grid section > .text-link { display: inline-block; margin-top: 10px; font-size: 13px; }
+.entity-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; margin-top: 13px; }
+.entity-controls label { display: grid; gap: 4px; font-size: 12px; font-weight: 700; color: #45594e; }
+.entity-controls input, .entity-controls select { background: #fff; border: 1px solid #cddacd; border-radius: 7px; padding: 6px 9px; font-size: 13px; font-weight: 400; }
+.entity-controls input { min-width: 220px; }
+.entity-controls .segmented { align-self: end; }
+.pager { justify-content: flex-start; align-items: center; margin-top: 12px; }
+.pager span { font-size: 13px; color: var(--muted); }
 .table-wrap { overflow: auto; margin-top: 12px; }
 table { border-collapse: collapse; width: 100%; font-size: 13px; text-align: left; }
 th, td { padding: 9px 10px; border-bottom: 1px solid #e7ede7; }

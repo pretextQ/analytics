@@ -16,6 +16,16 @@ export type Product = Comparison & {
   observations: string[]
   suggestions: string[]
 }
+export type AnalysisSummary = {
+  entities: number
+  metric?: string
+  primary_metric: string
+  decline_count: number
+  decline_loss: number
+  declines: Product[]
+  change_top: Product[]
+  composition: { top: Product[]; other: number; total: number }
+}
 export type ChartConfig = { explore_metric: string; explore_chart: 'bar' | 'pie' }
 export type DashboardConfig = ChartConfig & {
   rules_version: string
@@ -44,8 +54,7 @@ type Report = Omit<DashboardSummary, 'id' | 'created_at' | 'linkable'> & {
   aggregation: 'sum' | 'last'
   analysis: {
     totals: Comparison
-    products: Product[]
-    declines: Product[]
+    summary: AnalysisSummary
     period_days: number
     primary_metric: string
     timeseries: {
@@ -68,6 +77,29 @@ export type TemplateInfo = {
   currency: string
   metrics: MetricSpec[]
   fields: { key: string; label: string; required: boolean; header: string }[]
+}
+
+export type EntityQuery = {
+  search?: string
+  presence?: 'all' | 'decline' | 'current_only' | 'previous_only'
+  sort?: 'current' | 'change' | 'relative' | 'entity' | 'title'
+  direction?: 'asc' | 'desc'
+  metric?: string | null
+  offset?: number
+  limit?: number
+}
+export type EntityPage = {
+  items: Product[]
+  total: number
+  offset: number
+  limit: number
+  metric: string
+  presence: EntityQuery['presence']
+  search: string
+  sort: EntityQuery['sort']
+  direction: 'asc' | 'desc'
+  declines: number
+  primary_metric: string
 }
 
 export type LinkSummary = { id: string; dashboard_id: string; name: string; template: string }
@@ -133,6 +165,12 @@ export const api = {
   ),
   rename: (id: string, name: string) => request<Dashboard>(
     '/dashboards/' + encodeURIComponent(id), json('PATCH', { name }),
+  ),
+  summary: (id: string, metric?: string) => request<AnalysisSummary>(
+    '/dashboards/' + encodeURIComponent(id) + '/summary', json('POST', metric ? { metric } : {}),
+  ),
+  entities: (id: string, query: EntityQuery) => request<EntityPage>(
+    '/dashboards/' + encodeURIComponent(id) + '/entities', json('POST', query),
   ),
   links: (id: string) => request<{ links: LinkSummary[] }>('/dashboards/' + encodeURIComponent(id) + '/links'),
   link: (id: string, other: string) => request<{ id: string }>(

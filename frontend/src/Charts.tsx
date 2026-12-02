@@ -77,15 +77,15 @@ function Chart({ option, label, onProduct }: ChartProps) {
   return <div className="chart" role="img" aria-label={label} data-chart-label={label} ref={container} />
 }
 
-export function ChangeChart({ products, metric, spec, entityLabel, onProduct }: {
-  products: Product[]
+export function ChangeChart({ rows: provided, metric, spec, entityLabel, onProduct }: {
+  rows: Product[]
   metric: string
   spec?: MetricSpec
   entityLabel: string
   onProduct: ChartProps['onProduct']
 }) {
   const option = useMemo<EChartsOption>(() => {
-    const rows = [...products].sort((a, b) =>
+    const rows = [...provided].sort((a, b) =>
       Math.abs(b.changes[metric]?.absolute ?? 0) - Math.abs(a.changes[metric]?.absolute ?? 0),
     ).slice(0, 8)
     return {
@@ -102,26 +102,30 @@ export function ChangeChart({ products, metric, spec, entityLabel, onProduct }: 
         }),
       }],
     }
-  }, [products, metric, spec, entityLabel])
+  }, [provided, metric, spec, entityLabel])
   return <Chart label={'各' + entityLabel + '的两期' + (spec?.label ?? metric) + '变化条形图'} onProduct={onProduct} option={option} />
 }
 
-export function CompositionChart({ products, metric, spec, onProduct }: {
-  products: Product[]
+export function CompositionChart({ rows, other, total: reportedTotal, metric, spec, onProduct }: {
+  rows: Product[]
+  /** Current-period value summed over the entities outside the top rows. */
+  other?: number
+  /** Current-period value summed over every entity. */
+  total?: number
   metric: string
   spec?: MetricSpec
   onProduct: ChartProps['onProduct']
 }) {
   const { option, total, empty } = useMemo(() => {
     const key = metric
-    const sorted = [...products].filter(p => (p.current[key] ?? 0) > 0)
+    const sorted = [...rows].filter(p => (p.current[key] ?? 0) > 0)
       .sort((a, b) => (b.current[key] ?? 0) - (a.current[key] ?? 0))
     const top = sorted.slice(0, 5).map(p => ({ name: p.entity, value: p.current[key] ?? 0, entity: p.entity }))
-    const remaining = sorted.slice(5).reduce((sum, p) => sum + (p.current[key] ?? 0), 0)
+    const remaining = other ?? 0
     const names = new Map(sorted.map(p => [p.entity, productName(p)]))
     const label = (name: string) => names.get(name) ?? name
     const values = remaining > 0 ? [...top, { name: '其他商品', value: remaining }] : top
-    const sum = sorted.reduce((acc, p) => acc + (p.current[key] ?? 0), 0)
+    const sum = reportedTotal ?? sorted.reduce((acc, p) => acc + (p.current[key] ?? 0), 0)
     const chartOption: EChartsOption = {
       baseOption: {
         color: palette,
@@ -145,7 +149,7 @@ export function CompositionChart({ products, metric, spec, onProduct }: {
       }],
     }
     return { option: chartOption, total: sum, empty: values.length === 0 }
-  }, [products, metric, spec])
+  }, [rows, other, reportedTotal, metric, spec])
   if (empty) return <div className="chart-empty">本期暂无可展示的构成数据</div>
   return <div className="composition">
     <Chart label={'本期' + (spec?.label ?? metric) + '构成环形图'} onProduct={onProduct} option={option} />
@@ -153,8 +157,8 @@ export function CompositionChart({ products, metric, spec, onProduct }: {
   </div>
 }
 
-export function CompareChart({ products, metric, spec, entityLabel, onProduct }: {
-  products: Product[]
+export function CompareChart({ rows: provided, metric, spec, entityLabel, onProduct }: {
+  rows: Product[]
   metric: string
   spec?: MetricSpec
   entityLabel: string
@@ -162,7 +166,7 @@ export function CompareChart({ products, metric, spec, entityLabel, onProduct }:
 }) {
   const key = metric
   const option = useMemo<EChartsOption>(() => {
-    const rows = [...products].sort((a, b) => (b.current[key] ?? 0) - (a.current[key] ?? 0)).slice(0, 8)
+    const rows = [...provided].sort((a, b) => (b.current[key] ?? 0) - (a.current[key] ?? 0)).slice(0, 8)
     const makeData = (period: 'current' | 'previous') =>
       rows.map(p => ({ name: productName(p), value: p[period][key] ?? 0, entity: p.entity }))
     return {
@@ -178,7 +182,7 @@ export function CompareChart({ products, metric, spec, entityLabel, onProduct }:
         { name: '本期', type: 'bar', barMaxWidth: 15, data: makeData('current') },
       ],
     }
-  }, [products, metric, spec, entityLabel])
+  }, [provided, metric, spec, entityLabel])
   return <Chart label={'按' + entityLabel + '对比两期' + (spec?.label ?? metric) + '的条形图'} onProduct={onProduct} option={option} />
 }
 

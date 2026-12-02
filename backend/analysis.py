@@ -236,12 +236,9 @@ def analyze(report: Report, rules_version: str = RULES_VERSION, template: Report
         )
         for entity in current_by_entity.keys() | previous_by_entity.keys()
     ]
-    primary = template.diagnostics.primary if template.diagnostics else (template.metrics[0].key if template.metrics else "sales_cents")
+    primary = primary_metric(template)
     products.sort(key=lambda row: (-row["current"].get(primary, 0), row["entity"]))
-    declines = sorted(
-        (row for row in products if row["changes"].get(primary, {}).get("absolute", 0) < 0),
-        key=lambda row: (row["changes"][primary]["absolute"], row["entity"]),
-    )
+    declines = _declines(products, primary)
     return {
         "totals": _comparison(_total(report.current, template), _total(report.previous, template), template),
         "products": products,
@@ -250,6 +247,21 @@ def analyze(report: Report, rules_version: str = RULES_VERSION, template: Report
         "primary_metric": primary,
         "timeseries": _timeseries(report, template),
     }
+
+
+def primary_metric(template: ReportTemplate) -> str:
+    """The metric the dashboard leads with: the attribution primary."""
+
+    if template.diagnostics is not None:
+        return template.diagnostics.primary
+    return template.metrics[0].key if template.metrics else "sales_cents"
+
+
+def _declines(products: list[dict], primary: str) -> list[dict]:
+    return sorted(
+        (row for row in products if (row["changes"].get(primary) or {}).get("absolute", 0) < 0),
+        key=lambda row: (row["changes"][primary]["absolute"], row["entity"]),
+    )
 
 
 def _period_series(rows, template: ReportTemplate) -> tuple[list[date], dict]:
@@ -367,6 +379,11 @@ def dashboard_view(report: Report, name: str, config: dict, template: ReportTemp
                 warnings.append(
                     f"{label}有 {stale} 个{inline_label(template.entity.label)}使用早于 {end} 的快照。详见明细中的快照日期。"
                 )
+    products = analysis.pop("products")
+    declines = analysis.pop("declines")
+    analysis["summary"] = analysis_summary(products, declines, analysis["primary_metric"])
+    analysis["summary"]["entities"] = len(products)
+    analysis["summary"]["metric"] = analysis["primary_metric"]
     return {
         **dashboard_summary(report, name),
         "fields": report.fields,
@@ -383,4 +400,146 @@ def dashboard_view(report: Report, name: str, config: dict, template: ReportTemp
             for spec in template.ratios
         ],
         "analysis": analysis,
+    }
+
+
+SUMMARY_TOP = 8
+COMPOSITION_TOP = 5
+PRESENCE_FILTERS = {"all", "decline", "current_only", "previous_only"}
+SORT_FIELDS = {"current", "change", "relative", "entity", "title"}
+
+
+def analysis_summary(products: list[dict], declines: list[dict], primary: str) -> dict:
+    """The rows the charts and attribution cards draw, for one metric."""
+
+    """The slice of the entity list the first screen actually draws.
+
+    The dashboard ships aggregates and the rows the charts and the attribution
+    cards need, never the full list: at 20,000 entities the complete detail
+    was about 18 MB of JSON. The paged entity endpoint serves the rest.
+    """
+
+    def absolute(row: dict) -> float:
+        return abs((row["changes"].get(primary) or {}).get("absolute") or 0)
+
+    change_top = sorted(products, key=lambda row: (-absolute(row), row["entity"]))[:SUMMARY_TOP]
+    by_current = sorted(
+        products, key=lambda row: (-(row["current"].get(primary) or 0), row["entity"]),
+    )
+    composition_top = by_current[:COMPOSITION_TOP]
+    return {
+        "entities": len(products),
+        "primary_metric": primary,
+        "decline_count": len(declines),
+        "decline_loss": sum(absolute(row) for row in declines),
+        "declines": declines[:2],
+        "change_top": change_top,
+        "composition": {
+            "top": composition_top,
+            "other": sum(row["current"].get(primary) or 0 for row in by_current[COMPOSITION_TOP:]),
+            "total": sum(row["current"].get(primary) or 0 for row in by_current),
+        },
+    }
+
+
+def entity_rows(report: Report, template: ReportTemplate | None = None) -> list[dict]:
+    """Build the per-entity comparison rows shared by the detail query and export."""
+
+    template = template if template is not None else template_for(report.template)
+    current: dict[str, list[ProductRow]] = {}
+    for row in report.current.rows:
+        current.setdefault(row.entity, []).append(row)
+    previous: dict[str, list[ProductRow]] = {}
+    for row in report.previous.rows:
+        previous.setdefault(row.entity, []).append(row)
+    return [
+        _product(entity, current.get(entity, []), previous.get(entity, []), template)
+        for entity in current.keys() | previous.keys()
+    ]
+
+
+def query_entities(
+    report: Report,
+    template: ReportTemplate | None = None,
+    *,
+    search: str = "",
+    presence: str = "all",
+    sort: str = "current",
+    direction: str = "desc",
+    metric: str | None = None,
+    offset: int = 0,
+    limit: int = 50,
+) -> dict:
+    """Filter, order and page the entity detail rows.
+
+    Paging and filtering apply to the detail list only; the dashboard totals
+    and attribution summary keep using the full two-period report. The sort
+    key ends with the entity id so that two rows with equal values cannot
+    swap places between pages and appear twice or not at all.
+    """
+
+    template = template if template is not None else template_for(report.template)
+    if presence not in PRESENCE_FILTERS:
+        raise ValueError(f"unknown presence filter: {presence}")
+    if sort not in SORT_FIELDS:
+        raise ValueError(f"unknown sort field: {sort}")
+    key = metric or primary_metric(template)
+    if key not in template.metric_keys and key not in {spec.key for spec in template.ratios}:
+        raise ValueError(f"unknown metric: {key}")
+
+    rows = entity_rows(report, template)
+    needle = search.strip().casefold()
+    if needle:
+        rows = [
+            row for row in rows
+            if needle in row["entity"].casefold()
+            or needle in (row["title"] or "").casefold()
+            or needle in (row["parent_asin"] or "").casefold()
+        ]
+    if presence != "all":
+        if presence == "decline":
+            rows = [row for row in rows if ((row["changes"].get(key) or {}).get("absolute") or 0) < 0]
+        else:
+            rows = [row for row in rows if row["presence"] == presence]
+
+    descending = direction != "asc"
+
+    def numeric(row) -> float | None:
+        change = row["changes"].get(key) or {}
+        if sort == "change":
+            return change.get("absolute")
+        if sort == "relative":
+            return change.get("relative")
+        return row["current"].get(key)
+
+    def text(row) -> str:
+        return row["entity"] if sort == "entity" else (row["title"] or "").casefold()
+
+    if sort in {"entity", "title"}:
+        ordered = sorted(rows, key=lambda row: (text(row), row["entity"]), reverse=descending)
+    else:
+        # None sorts last in either direction rather than pretending to be 0,
+        # and the entity id breaks ties so paging stays stable.
+        ordered = sorted(
+            rows,
+            key=lambda row: (numeric(row) is None, -(numeric(row) or 0), row["entity"]),
+        )
+        if not descending:
+            ordered.sort(key=lambda row: (numeric(row) is None, numeric(row) or 0, row["entity"]))
+
+    total = len(ordered)
+    start = max(offset, 0)
+    page = ordered[start:start + max(limit, 0)]
+    return {
+        "items": page,
+        "total": total,
+        "offset": start,
+        "limit": limit,
+        "metric": key,
+        "presence": presence,
+        "search": search,
+        "sort": sort,
+        "direction": "desc" if descending else "asc",
+        "declines": len(_declines(entity_rows(report, template), primary_metric(template))),
+        "primary_metric": primary_metric(template),
     }

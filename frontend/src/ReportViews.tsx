@@ -1,10 +1,25 @@
-import { useId, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
-import type { ChartConfig, Comparison, Dashboard, DashboardConfig, Joined, MetricSpec, Product } from './api'
+import type { AnalysisSummary, ChartConfig, Comparison, Dashboard, DashboardConfig, Joined, MetricSpec, Product } from './api'
+import { api } from './api'
 import { ChangeChart, CompareChart, CompositionChart, DualAxisChart, TrendChart } from './Charts'
+import { EntityTable } from './EntityTable'
 import { changeTone, metricText, periodText, presenceText, productName, ratioText, relativeText, signedText, specOf } from './format'
 
 type ReportProps = { report: Dashboard; onProduct: (entity: string) => void }
+
+/** Load the chart rows for one metric without pulling the whole entity list. */
+function useMetricSummary(dashboardId: string, metric: string, config: DashboardConfig) {
+  const [summary, setSummary] = useState<AnalysisSummary>()
+  const key = dashboardId + '/' + metric + '/' + config.rules_version + '/' + config.explore_metric
+  useEffect(() => {
+    let active = true
+    api.summary(dashboardId, metric).then(value => { if (active) setSummary(value) })
+      .catch(() => { if (active) setSummary(undefined) })
+    return () => { active = false }
+  }, [key, dashboardId, metric])
+  return summary
+}
 
 export function ReportPills({ report }: { report: Dashboard }) {
   return <>
@@ -40,71 +55,10 @@ function MetricCards({ comparison, config, specs }: {
   </div>
 }
 
-function ProductTable({ products, onProduct, specs, entityLabel }: {
-  products: Product[]
-  onProduct: ReportProps['onProduct']
-  specs: MetricSpec[]
-  entityLabel: string
-}) {
-  const primary = specs[0]
-  const secondary = specs.slice(1)
-  return <div className="table-wrap">
-    <table>
-      <thead><tr>
-        <th scope="col">{entityLabel}</th><th scope="col">周期覆盖</th>
-        <th scope="col" className="number">对照期{primary?.label}</th>
-        <th scope="col" className="number">本期{primary?.label}</th>
-        <th scope="col" className="number">{primary?.label}变化</th>
-        {secondary.map(spec => <th scope="col" className="number" key={spec.key}>本期{spec.label}</th>)}
-      </tr></thead>
-      <tbody>{products.map(product => <tr key={product.entity}>
-        <th scope="row">
-          <button className="text-link product-link" onClick={() => onProduct(product.entity)}>{productName(product)}</button>
-          <small>{product.entity}</small>
-        </th>
-        <td><span className={'chip ' + (product.presence === 'both' ? '' : 'subtle-warn')}>{presenceText[product.presence]}</span></td>
-        <td className="number">{primary && metricText(primary, product.previous[primary.key])}
-          {product.snapshot_dates && <small>快照 {product.snapshot_dates.previous ?? '无记录'}</small>}</td>
-        <td className="number">{primary && metricText(primary, product.current[primary.key])}
-          {product.snapshot_dates && <small>快照 {product.snapshot_dates.current ?? '无记录'}</small>}</td>
-        <td className={'number ' + (primary ? changeTone(product.changes[primary.key]) : '')}>
-          {primary && signedText(primary, product.changes[primary.key].absolute)}
-          <small>{primary && relativeText(product.changes[primary.key])}</small></td>
-        {secondary.map(spec => <td className="number" key={spec.key}>{metricText(spec, product.current[spec.key])}</td>)}
-      </tr>)}</tbody>
-    </table>
-  </div>
-}
-
-function ExploreTable({ products, metric, onProduct, spec, entityLabel }: {
-  products: Product[]
-  metric: string
-  onProduct: ReportProps['onProduct']
-  spec: MetricSpec | undefined
-  entityLabel: string
-}) {
-  const key = metric
-  const ordered = [...products].sort((a, b) => (b.current[key] ?? 0) - (a.current[key] ?? 0))
-  return <div className="table-wrap">
-    <table>
-      <thead><tr><th scope="col">{entityLabel}</th><th scope="col">周期覆盖</th><th scope="col" className="number">对照期</th>
-        <th scope="col" className="number">本期</th><th scope="col" className="number">变化量</th>
-        <th scope="col" className="number">变化率</th></tr></thead>
-      <tbody>{ordered.map(product => <tr key={product.entity}>
-        <th scope="row"><button className="text-link product-link" onClick={() => onProduct(product.entity)}>{productName(product)}</button>
-          <small>{product.entity}</small></th>
-        <td>{presenceText[product.presence]}</td>
-        <td className="number">{metricText(spec, product.previous[key])}</td>
-        <td className="number">{metricText(spec, product.current[key])}</td>
-        <td className={'number ' + changeTone(product.changes[key])}>{signedText(spec, product.changes[key].absolute)}</td>
-        <td className="number">{relativeText(product.changes[key])}</td>
-      </tr>)}</tbody>
-    </table>
-  </div>
-}
-
-function Findings({ declines, onProduct, spec, entityLabel }: {
+function Findings({ declines, declineCount, declineLoss, onProduct, spec, entityLabel }: {
   declines: Product[]
+  declineCount: number
+  declineLoss: number
   onProduct: ReportProps['onProduct']
   entityLabel: string
   spec: MetricSpec | undefined
@@ -112,7 +66,9 @@ function Findings({ declines, onProduct, spec, entityLabel }: {
   const largest = declines.slice(0, 2)
   const lead = largest[0]
   const loss = (p: Product) => spec ? Math.abs(p.changes[spec.key].absolute ?? 0) : 0
-  const totalLoss = declines.reduce((sum, product) => sum + loss(product), 0)
+  // The counts and the total come from the whole report, not from the two
+  // rows shown here, so the summary still describes every declining entity.
+  const totalLoss = declineLoss
   const largestLoss = largest.reduce((sum, product) => sum + loss(product), 0)
 
   return <div className="findings-grid">
@@ -121,7 +77,7 @@ function Findings({ declines, onProduct, spec, entityLabel }: {
       <h2>{lead && totalLoss > 0
         ? '前 ' + largest.length + ' 个' + entityLabel + '贡献了 ' + ratioText(largestLoss / totalLoss) + ' 的下滑'
         : '本期没有' + (spec?.label ?? '指标') + '下滑的' + entityLabel}</h2>
-      {lead && <><p>{spec?.label}下降的{entityLabel}合计减少 {metricText(spec, totalLoss)}。</p>
+      {lead && <><p>{spec?.label}下降的 {declineCount} 个{entityLabel}合计减少 {metricText(spec, totalLoss)}。</p>
         <ul className="loss-list">{largest.map(product => <li key={product.entity}>
           <button className="text-link" onClick={() => onProduct(product.entity)}>{productName(product)}</button>
           <b className="down">{signedText(spec, product.changes[spec!.key].absolute)}</b>
@@ -146,6 +102,8 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
   notice?: ReactNode
   linksPanel?: ReactNode
 }) {
+  // Reload the detail list when the dashboard identity or config changes.
+  const reportVersion = report.created_at + report.name + report.config.explore_metric
   const nameId = useId()
   const primary = report.metrics[0]
   const entityLabel = report.entity.label
@@ -192,23 +150,23 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
     <div className="overview-grid">
       <section className="card chart-card">
         <h2>{primary?.label}变化</h2><p>按{entityLabel}查看两期{primary?.label}差额，最多显示变化最大的 8 个{entityLabel}。</p>
-        <ChangeChart products={report.analysis.products} metric={primary?.key ?? 'sales_cents'}
+        <ChangeChart rows={report.analysis.summary.change_top} metric={primary?.key ?? 'sales_cents'}
           spec={primary} entityLabel={entityLabel} onProduct={onProduct} />
       </section>
       <section className="card chart-card">
         <h2>本期{primary?.label}构成</h2><p>按{entityLabel}查看本期{primary?.label}占比。</p>
-        <CompositionChart products={report.analysis.products} metric={primary?.key ?? 'sales_cents'}
-          spec={primary} onProduct={onProduct} />
+        <CompositionChart rows={report.analysis.summary.composition.top}
+          other={report.analysis.summary.composition.other}
+          total={report.analysis.summary.composition.total}
+          metric={primary?.key ?? 'sales_cents'} spec={primary} onProduct={onProduct} />
       </section>
     </div>
-    <Findings declines={report.analysis.declines} onProduct={onProduct}
+    <Findings declines={report.analysis.summary.declines} declineCount={report.analysis.summary.decline_count}
+      declineLoss={report.analysis.summary.decline_loss} onProduct={onProduct}
       spec={specOf(report.metrics, trendMetric)} entityLabel={entityLabel} />
     {linksPanel}
-    <section className="card">
-      <h2>{entityLabel} 明细</h2><p>按{entityLabel}对齐，共 {report.analysis.products.length} 个{entityLabel}。选择后查看两期完整指标。</p>
-      <ProductTable products={report.analysis.products} onProduct={onProduct}
-        specs={report.metrics} entityLabel={entityLabel} />
-    </section>
+    <EntityTable dashboardId={report.id} specs={report.metrics} entityLabel={entityLabel}
+      onProduct={onProduct} version={reportVersion} />
   </>
 }
 
@@ -361,6 +319,8 @@ export function Explore({ report, onProduct, onConfig, busy, notice }: ReportPro
   const spec = specOf(report.metrics, metric)
   const label = spec?.label ?? metric
   const choices = report.metrics.filter(item => !item.ratio)
+  const summary = useMetricSummary(report.id, metric, report.config)
+  const configRevision = metric + report.config.explore_chart
   return <>
     <header className="page-title"><div><h1>数据探索</h1>
       <p>按{report.entity.label}分组，切换指标和图表查看同一份报表。</p></div></header>
@@ -377,11 +337,14 @@ export function Explore({ report, onProduct, onConfig, busy, notice }: ReportPro
               onClick={() => onConfig({ explore_metric: metric, explore_chart: 'pie' })}>饼图</button>
           </div>
         </div>
-        {chart === 'bar'
-          ? <CompareChart products={report.analysis.products} metric={metric}
-              spec={spec} entityLabel={report.entity.label} onProduct={onProduct} />
-          : <CompositionChart products={report.analysis.products} metric={metric}
-              spec={specOf(report.metrics, metric)} onProduct={onProduct} />}
+        {summary === undefined
+          ? <p className="chart-empty" role="status">正在读取{label}数据…</p>
+          : chart === 'bar'
+            ? <CompareChart rows={summary.change_top} metric={metric}
+                spec={spec} entityLabel={report.entity.label} onProduct={onProduct} />
+            : <CompositionChart rows={summary.composition.top} other={summary.composition.other}
+                total={summary.composition.total} metric={metric}
+                spec={specOf(report.metrics, metric)} onProduct={onProduct} />}
       </section>
       <section className="card">
         <h2>图表配置</h2>
@@ -397,10 +360,7 @@ export function Explore({ report, onProduct, onConfig, busy, notice }: ReportPro
         </dl>
       </section>
     </div>
-    <section className="card"><h2>{report.entity.label}数据</h2>
-      <p>按{report.entity.label}分组 · {label} · 共 {report.analysis.products.length} 个{report.entity.label}</p>
-      <ExploreTable products={report.analysis.products} metric={metric} onProduct={onProduct}
-        spec={spec} entityLabel={report.entity.label} />
-    </section>
+    <EntityTable dashboardId={report.id} specs={report.metrics} entityLabel={report.entity.label}
+      metric={metric} onProduct={onProduct} version={report.created_at + metric + configRevision} />
   </>
 }

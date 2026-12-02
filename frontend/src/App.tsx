@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { ChartConfig, Dashboard, DashboardSummary, Joined, LinkSummary } from './api'
+import type { ChartConfig, Dashboard, DashboardSummary, Joined, LinkSummary, Product } from './api'
 import { api } from './api'
 import { ErrorNotice, ImportFlow } from './ImportFlow'
 import { Explore, Linked, Overview, ProductDetail } from './ReportViews'
@@ -46,6 +46,8 @@ export function App() {
   const [linkedRetry, setLinkedRetry] = useState(0)
   const [linkError, setLinkError] = useState<Error>()
   const [savingConfig, setSavingConfig] = useState(false)
+  const [productResult, setProductResult] = useState<{ dashboardId: string; entity: string; product: Product }>()
+  const [productError, setProductError] = useState<Error>()
   const [retry, setRetry] = useState(0)
   const selectedId = route.id || saved?.[0]?.id
   const selected = report?.id === selectedId ? report : undefined
@@ -94,6 +96,22 @@ export function App() {
     })
     return () => { active = false }
   }, [selectedId, onImportPage, linkedWith, linksRevision])
+
+  useEffect(() => {
+    const entity = route.page === 'product' ? route.entity : undefined
+    if (!selectedId || !entity) { setProductResult(undefined); return }
+    let active = true
+    setProductError(undefined)
+    api.entities(selectedId, { search: entity, limit: 200 }).then(page => {
+      if (!active) return
+      const found = page.items.find(item => item.entity === entity)
+      if (found) setProductResult({ dashboardId: selectedId, entity, product: found })
+      else setProductError(new Error('找不到该商品。'))
+    }).catch(problem => {
+      if (active) setProductError(asError(problem))
+    })
+    return () => { active = false }
+  }, [selectedId, route.page, route.entity, retry])
 
   useEffect(() => {
     if (!selectedId || !linkedWith) { setLinkedResult(undefined); return }
@@ -176,7 +194,8 @@ export function App() {
   const dashboardLink = <a className="button" href={url('dashboard', selectedId)}>返回看板</a>
   const importLink = <a className="button" href={url('import')}>导入 CSV</a>
   const page = route.page
-  const product = selected?.analysis.products.find(item => item.entity === route.entity)
+  const product = productResult && productResult.entity === route.entity
+    && productResult.dashboardId === selectedId ? productResult.product : undefined
   const serviceError = selectedId ? reportError : listError
 
   return <div className="shell">
@@ -233,7 +252,8 @@ export function App() {
             onConfig={config => void configure(config)} busy={savingConfig}
             notice={configError && <ErrorNotice error={configError} />} />
           : page === 'product' ? (product ? <ProductDetail report={selected} product={product} backLink={dashboardLink} />
-            : <section className="card"><h1>找不到该商品</h1>{dashboardLink}</section>)
+            : productError ? <><ErrorNotice error={productError} /><div className="title-actions">{dashboardLink}</div></>
+            : <section className="card" role="status">正在读取商品明细…</section>)
           : <Overview report={selected} onProduct={onProduct} importLink={importLink}
             onRename={name => void rename(name)}
             notice={renameError && <ErrorNotice error={renameError} />}
