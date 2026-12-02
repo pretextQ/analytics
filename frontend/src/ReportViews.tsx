@@ -132,6 +132,7 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
 }) {
   const nameId = useId()
   const primary = report.metrics[0]
+  const entityLabel = report.entity.label
   return <>
     <header className="page-title">
       <div><h1>{report.name}</h1><p>对比两期{primary?.label ?? '指标'}及其构成。</p></div>
@@ -153,17 +154,19 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
     <MetricCards comparison={report.analysis.totals} config={report.config} specs={report.metrics} />
     <div className="overview-grid">
       <section className="card chart-card">
-        <h2>{primary?.label}变化</h2><p>按子 ASIN 查看两期{primary?.label}差额，最多显示变化最大的 8 件商品。</p>
-        <ChangeChart products={report.analysis.products} metric={primary?.key ?? 'sales_cents'} onProduct={onProduct} />
+        <h2>{primary?.label}变化</h2><p>按{entityLabel}查看两期{primary?.label}差额，最多显示变化最大的 8 个{entityLabel}。</p>
+        <ChangeChart products={report.analysis.products} metric={primary?.key ?? 'sales_cents'}
+          spec={primary} entityLabel={entityLabel} onProduct={onProduct} />
       </section>
       <section className="card chart-card">
         <h2>本期{primary?.label}构成</h2><p>按商品查看本期{primary?.label}占比。</p>
-        <CompositionChart products={report.analysis.products} metric={primary?.key ?? 'sales_cents'} onProduct={onProduct} />
+        <CompositionChart products={report.analysis.products} metric={primary?.key ?? 'sales_cents'}
+          spec={primary} onProduct={onProduct} />
       </section>
     </div>
     <Findings declines={report.analysis.declines} onProduct={onProduct} spec={primary} />
     <section className="card">
-      <h2>商品明细</h2><p>按子 ASIN 对齐，共 {report.analysis.products.length} 件商品。选择商品查看两期完整指标。</p>
+      <h2>{entityLabel}明细</h2><p>按{entityLabel}对齐，共 {report.analysis.products.length} 个{entityLabel}。选择后查看两期完整指标。</p>
       <ProductTable products={report.analysis.products} onProduct={onProduct} specs={report.metrics} />
     </section>
   </>
@@ -172,8 +175,8 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
 export function ProductDetail({ report, product, backLink }: { report: Dashboard; product: Product; backLink: ReactNode }) {
   return <>
     <header className="page-title">
-      <div><h1>{productName(product)}</h1><p>子 ASIN {product.asin}
-        {product.parent_asin && <> · 父 ASIN {product.parent_asin}</>}
+      <div><h1>{productName(product)}</h1><p>{report.entity.label} {product.asin}
+        {product.parent_asin && <> · 上级 {product.parent_asin}</>}
         {' · ' + presenceText[product.presence]}</p></div>
       {backLink}
     </header>
@@ -246,7 +249,8 @@ export function Explore({ report, onProduct, onConfig, busy, notice }: ReportPro
           </div>
         </div>
         {chart === 'bar'
-          ? <CompareChart products={report.analysis.products} metric={metric} onProduct={onProduct} />
+          ? <CompareChart products={report.analysis.products} metric={metric}
+              spec={spec} entityLabel={report.entity.label} onProduct={onProduct} />
           : <CompositionChart products={report.analysis.products} metric={metric} onProduct={onProduct} />}
       </section>
       <section className="card">
@@ -257,7 +261,7 @@ export function Explore({ report, onProduct, onConfig, busy, notice }: ReportPro
             onClick={() => onConfig({ explore_metric: item.key, explore_chart: chart })}>{item.label}</button>)}
         </div>
         <dl className="explore-facts">
-          <div><dt>分组字段</dt><dd>商品 / 子 ASIN</dd></div>
+          <div><dt>分组字段</dt><dd>{report.entity.label}</dd></div>
           <div><dt>汇总方式</dt><dd>求和</dd></div>
           <div><dt>周期</dt><dd>{chart === 'bar' ? '本期与对照期' : '本期'}</dd></div>
         </dl>

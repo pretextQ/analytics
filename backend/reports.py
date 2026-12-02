@@ -21,6 +21,8 @@ MONEY_PATTERN = re.compile(
 )
 US_MARKETPLACES = {"us", "usa", "amazon.com", "united states", "amazon us", "atvpdkikx0der", "美国", "美国站"}
 USD_CURRENCIES = {"usd", "$", "us$"}
+MARKETS = {"US": US_MARKETPLACES}
+CURRENCIES = {"USD": USD_CURRENCIES}
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,20 @@ class Diagnostics:
 
 
 @dataclass(frozen=True)
+class EntitySpec:
+    """Declares the column rows are keyed by, and how to validate it."""
+
+    key: str
+    label: str
+    pattern: str
+    uppercase: bool = True
+    detail_label: str = ""
+
+    def normalize(self, value: str) -> str:
+        return value.upper() if self.uppercase else value
+
+
+@dataclass(frozen=True)
 class ReportTemplate:
     key: str
     name: str
@@ -52,6 +68,17 @@ class ReportTemplate:
     metrics: tuple[MetricSpec, ...]
     ratios: tuple[RatioSpec, ...] = ()
     diagnostics: Diagnostics | None = None
+    entity: EntitySpec = EntitySpec("asin", "子 ASIN", r"[A-Z0-9]{10}")
+    title_field: str = "title"
+    parent_field: str = "parent_asin"
+    marketplace_field: str = ""
+    quantities: dict[str, set[str]] | None = None
+
+    def markets(self) -> set[str]:
+        return MARKETS.get(self.site, set())
+
+    def currencies(self) -> set[str]:
+        return CURRENCIES.get(self.currency, set())
 
     @property
     def metric_keys(self) -> tuple[str, ...]:
@@ -92,7 +119,41 @@ AMAZON_US = ReportTemplate(
     diagnostics=Diagnostics("sales_cents", "sessions", "conversion", "sales_cents", "units"),
 )
 
-TEMPLATES: dict[str, ReportTemplate] = {AMAZON_US.key: AMAZON_US}
+AMAZON_ADS = ReportTemplate(
+    key="amazon-ads-campaign-v1",
+    name="亚马逊美国站广告活动周报",
+    site="US",
+    currency="USD",
+    entity=EntitySpec("campaign", "广告活动", r"[^\x00-\x1f]{1,150}", uppercase=False),
+    title_field="campaign",
+    parent_field="",
+    marketplace_field="site",
+    fields=(
+        Field("campaign", "广告活动", True, ("Campaign Name", "Campaign", "广告活动名称", "广告活动")),
+        Field("spend_cents", "广告花费", True, ("Spend", "Cost", "广告花费", "花费")),
+        Field("sales_cents", "广告销售额", True, ("7 Day Total Sales", "Sales", "广告销售额", "销售额")),
+        Field("clicks", "点击量", True, ("Clicks", "点击量", "点击次数")),
+        Field("impressions", "曝光量", True, ("Impressions", "曝光量", "展示次数")),
+        Field("units", "广告订单件数", True, ("7 Day Total Units (#)", "Total Units", "Units", "广告订单件数")),
+        Field("site", "站点", False, ("Marketplace", "站点", "商城")),
+        Field("currency", "币种", False, ("Currency", "币种", "货币")),
+    ),
+    metrics=(
+        MetricSpec("spend_cents", "广告花费", "money", "两期分别汇总广告活动的花费，以美分保存。"),
+        MetricSpec("sales_cents", "广告销售额", "money", "两期分别汇总广告活动带来的销售额，以美分保存。"),
+        MetricSpec("clicks", "点击量", "count", "两期分别汇总广告点击次数。"),
+        MetricSpec("impressions", "曝光量", "count", "两期分别汇总广告曝光次数。"),
+        MetricSpec("units", "广告订单件数", "count", "两期分别汇总广告带来的订单件数。"),
+    ),
+    ratios=(
+        RatioSpec("acos", "ACOS", "spend_cents", "sales_cents", "广告花费 ÷ 广告销售额。销售额为 0 时无值。"),
+        RatioSpec("ctr", "点击率", "clicks", "impressions", "点击量 ÷ 曝光量。曝光为 0 时无值。"),
+        RatioSpec("cvr", "点击转化率", "units", "clicks", "订单件数 ÷ 点击量。点击为 0 时无值。"),
+    ),
+    diagnostics=Diagnostics("sales_cents", "impressions", "ctr", "spend_cents", "clicks"),
+)
+
+TEMPLATES: dict[str, ReportTemplate] = {AMAZON_US.key: AMAZON_US, AMAZON_ADS.key: AMAZON_ADS}
 
 
 def template_for(key: str) -> ReportTemplate:
@@ -225,11 +286,41 @@ def _money(value: str) -> int:
     return cents
 
 
+def _percent(value: str) -> int:
+    """Parse a percentage into basis points (1% == 100)."""
+
+    match = re.fullmatch(rf"({INTEGER_PATTERN}(?:\.[0-9]{{1,2}})?)\s*%?", value.strip())
+    if not match:
+        raise ValueError("请填写百分比，例如 12.5% 或 12.5。")
+    whole, _, fraction = match[1].partition(".")
+    scaled = _integer(whole) * 10_000 + int((fraction or "").ljust(4, "0")[:4])
+    if scaled > MAX_INTEGER:
+        raise ValueError("数值过大。")
+    return scaled
+
+
+def _decimal(value: str) -> int:
+    """Parse a decimal into hundredths, used for averages such as CPC."""
+
+    match = re.fullmatch(rf"({INTEGER_PATTERN}(?:\.[0-9]{{1,2}})?)", value.strip())
+    if not match:
+        raise ValueError("请填写数值，最多两位小数，例如 0.85。")
+    whole, _, fraction = match[1].partition(".")
+    scaled = _integer(whole) * 100 + int((fraction or "").ljust(2, "0")[:2])
+    if scaled > MAX_INTEGER:
+        raise ValueError("数值过大。")
+    return scaled
+
+
 def _check_template(template: ReportTemplate) -> None:
     field_keys = {field.key for field in template.fields}
     unknown = [spec.key for spec in template.metrics if spec.key not in field_keys]
     if unknown:
         raise ValueError(f"Template {template.key} declares metrics without matching fields: {', '.join(unknown)}")
+    referenced = {template.entity.key, template.title_field, template.parent_field, template.marketplace_field}
+    missing = sorted(item for item in referenced if item and item not in field_keys)
+    if missing:
+        raise ValueError(f"Template {template.key} references undeclared fields: {', '.join(missing)}")
     ratio_keys = {spec.key for spec in template.ratios}
     if template.diagnostics is not None:
         used = {
@@ -256,33 +347,39 @@ def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) ->
         for field in template.fields
     }
     values = pd.DataFrame(columns, index=raw.index)
-    values["asin"] = values["asin"].str.upper()
-    duplicate_rows = values["asin"].duplicated(keep="first")
-    first_rows = values.loc[~duplicate_rows].reset_index().set_index("asin")["index"].to_dict()
+    entity = template.entity
+    values[entity.key] = values[entity.key].map(entity.normalize)
+    duplicate_rows = values[entity.key].duplicated(keep="first")
+    first_rows = values.loc[~duplicate_rows].reset_index().set_index(entity.key)["index"].to_dict()
     errors: list[dict] = []
     rows: list[ProductRow] = []
     field_labels = {field.key: field.label for field in template.fields}
+    quantities = template.quantities or {}
     for record in values.itertuples():
         row_number = int(record.Index)
-        if not re.fullmatch(r"[A-Z0-9]{10}", record.asin):
-            errors.append(issue(period, "子 ASIN 必须是 10 位字母或数字。", row=row_number, field=field_labels["asin"]))
+        key = getattr(record, entity.key)
+        if not re.fullmatch(entity.pattern, key):
+            errors.append(issue(period, f"{entity.label}格式不正确。", row=row_number, field=field_labels[entity.key]))
         elif duplicate_rows.at[row_number]:
-            errors.append(issue(period, f"{record.asin} 与第 {first_rows[record.asin]} 行重复，请导出按子 ASIN 汇总的报表。", row=row_number, field=field_labels["asin"]))
-        if record.site and _header_key(record.site) not in US_MARKETPLACES:
-            errors.append(issue(period, "此模板只接受美国站报表。", row=row_number, field=field_labels["site"]))
-        if record.currency and _header_key(record.currency) not in USD_CURRENCIES:
-            errors.append(issue(period, "两期报表都必须使用 USD。", row=row_number, field=field_labels["currency"]))
+            errors.append(issue(period, f"{key} 与第 {first_rows[key]} 行重复，请导出按{entity.label}汇总的报表。", row=row_number, field=field_labels[entity.key]))
+        if template.marketplace_field and getattr(record, template.marketplace_field, ""):
+            if _header_key(getattr(record, template.marketplace_field)) not in template.markets():
+                errors.append(issue(period, "此模板只接受美国站报表。", row=row_number, field=field_labels[template.marketplace_field]))
+        if record.currency and _header_key(record.currency) not in template.currencies():
+            errors.append(issue(period, f"两期报表都必须使用 {template.currency}。", row=row_number, field=field_labels["currency"]))
 
         parsed = {}
         for spec in template.metrics:
             try:
-                parsed[spec.key] = spec.parse(getattr(record, spec.key))
+                parsed[spec.key] = spec.parse(getattr(record, spec.key), quantities.get(spec.key, frozenset()))
             except ValueError as error:
                 errors.append(issue(period, str(error), row=row_number, field=field_labels[spec.key]))
         if len(errors) >= MAX_ERRORS:
             break
         if len(parsed) == len(template.metrics):
-            rows.append(ProductRow(record.asin, record.title, record.parent_asin.upper(), parsed))
+            title = getattr(record, template.title_field, "") if template.title_field else ""
+            parent = getattr(record, template.parent_field, "") if template.parent_field else ""
+            rows.append(ProductRow(key, title, parent.upper() if parent else "", parsed))
     if errors:
         raise ReportValidationError(errors)
     for spec in template.metrics:
@@ -330,22 +427,41 @@ def parse_report(
         raise ReportValidationError(errors)
 
     current, previous = periods["current"], periods["previous"]
-    current_asins, previous_asins = {row.asin for row in current.rows}, {row.asin for row in previous.rows}
+    entity_label = template.entity.label
+    current_keys = {row.asin for row in current.rows}
+    previous_keys = {row.asin for row in previous.rows}
     warnings = []
-    if current_asins != previous_asins:
-        warnings.append(f"仅本期出现 {len(current_asins - previous_asins)} 个商品，仅上期出现 {len(previous_asins - current_asins)} 个商品。缺少的一期在加总时按 0 处理。")
+    if current_keys != previous_keys:
+        warnings.append(
+            f"仅本期出现 {len(current_keys - previous_keys)} 个{entity_label}，"
+            f"仅上期出现 {len(previous_keys - current_keys)} 个{entity_label}。缺少的一期在加总时按 0 处理。"
+        )
     for label, period in (("本期", current), ("上期", previous)):
-        zero_sessions = sum(row.metrics.get("sessions", 0) == 0 for row in period.rows)
-        if zero_sessions:
-            warnings.append(f"{label}有 {zero_sessions} 个商品会话数为 0，其单位会话销量比显示为无值。")
+        for spec in template.ratios:
+            blank = sum(spec.compute(row.metrics) is None for row in period.rows)
+            if blank:
+                warnings.append(
+                    f"{label}有 {blank} 个{entity_label}的{spec.label}因分母为 0 而显示为无值。"
+                )
     return Report(template.key, site, currency, is_demo, current, previous, fields, warnings)
+
+
+DEMO_FILES = {
+    AMAZON_US.key: ("amazon-us-current.csv", "amazon-us-previous.csv"),
+    AMAZON_ADS.key: ("amazon-ads-current.csv", "amazon-ads-previous.csv"),
+}
+DEMO_DATES = ((date(2026, 11, 23), date(2026, 11, 29)), (date(2026, 11, 16), date(2026, 11, 22)))
 
 
 def demo_report(template: ReportTemplate = AMAZON_US) -> Report:
     directory = Path(__file__).resolve().parent.parent / "samples"
-    current, previous = directory / "amazon-us-current.csv", directory / "amazon-us-previous.csv"
+    try:
+        current_name, previous_name = DEMO_FILES[template.key]
+    except KeyError:
+        raise UnknownTemplateError(template.key) from None
+    (current_start, current_end), (previous_start, previous_end) = DEMO_DATES
     return parse_report(
-        PeriodInput(date(2026, 11, 23), date(2026, 11, 29), current.name, current.read_bytes()),
-        PeriodInput(date(2026, 11, 16), date(2026, 11, 22), previous.name, previous.read_bytes()),
+        PeriodInput(current_start, current_end, current_name, (directory / current_name).read_bytes()),
+        PeriodInput(previous_start, previous_end, previous_name, (directory / previous_name).read_bytes()),
         is_demo=True, template=template,
     )

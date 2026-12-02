@@ -207,6 +207,44 @@ class ReportApiTests(TestCase):
         self.assertTrue(any(error.get("field") == "币种" for error in errors))
         self.assertTrue(any("双引号" in error["message"] for error in errors))
 
+    def test_ads_template_runs_without_template_specific_code(self):
+        response = self.client.post("/api/preview/demo?template=amazon-ads-campaign-v1")
+        self.assertEqual(response.status_code, 200, response.text)
+        ads = response.json()
+        self.assertEqual(ads["template_key"], "amazon-ads-campaign-v1")
+        self.assertEqual(ads["name"], "亚马逊美国站广告活动周报")
+        self.assertEqual(ads["site"], "US")
+        totals = ads["analysis"]["totals"]["current"]
+        self.assertEqual(totals["spend_cents"], 62145)
+        self.assertEqual(totals["sales_cents"], 381180)
+        self.assertEqual(totals["clicks"], 2040)
+        self.assertAlmostEqual(totals["acos"], 62145 / 381180)
+        self.assertAlmostEqual(totals["ctr"], 2040 / 63300)
+        self.assertEqual(ads["analysis"]["primary_metric"], "sales_cents")
+        self.assertEqual(
+            [metric["key"] for metric in ads["metrics"]],
+            ["spend_cents", "sales_cents", "clicks", "impressions", "units", "acos", "ctr", "cvr"],
+        )
+        self.assertTrue(ads["metrics"][-1]["ratio"])
+        self.assertEqual(ads["config"]["explore_metric"], "spend_cents")
+        campaign = ads["analysis"]["products"][0]["asin"]
+        self.assertTrue(campaign.startswith("SP") or campaign.startswith("SB") or campaign.startswith("SD"))
+
+        saved = self.client.post("/api/dashboards", json={
+            "preview_id": ads["preview_id"], "name": "广告周报",
+            "config": {"explore_metric": "clicks", "explore_chart": "bar"},
+        })
+        self.assertEqual(saved.status_code, 201, saved.text)
+        self.assertEqual(saved.json()["config"]["explore_metric"], "clicks")
+        self.assertEqual(saved.json()["metrics"][2]["key"], "clicks")
+
+        endpoint = f"/api/dashboards/{saved.json()['id']}"
+        bad = self.client.patch(f"{endpoint}/config", json={"explore_metric": "sessions"})
+        self.assertEqual(bad.status_code, 422, bad.text)
+        ok = self.client.patch(f"{endpoint}/config", json={"explore_metric": "impressions"})
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertEqual(ok.json()["config"]["explore_metric"], "impressions")
+
     def test_demo_is_explicit_and_has_expected_rows(self):
         response = self.client.post("/api/preview/demo")
         self.assertEqual(response.status_code, 200, response.text)

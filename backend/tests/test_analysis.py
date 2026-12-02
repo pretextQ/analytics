@@ -3,7 +3,7 @@ from unittest import TestCase
 
 from backend.analysis import analyze
 from backend.models import MetricSpec, Period, ProductRow, RatioSpec, Report
-from backend.reports import AMAZON_US, Diagnostics, Field, ReportTemplate, _check_template
+from backend.reports import AMAZON_US, Diagnostics, EntitySpec, Field, ReportTemplate, _check_template
 
 
 def row(asin, title, sales, units, sessions, parent=""):
@@ -95,10 +95,15 @@ class AnalysisTests(TestCase):
     def test_template_diagnostics_must_reference_known_metrics(self):
         broken = ReportTemplate(
             key="broken-v1", name="坏模板", site="US", currency="USD",
-            fields=(Field("a", "A", True, ("a",)),),
+            fields=(
+                Field("a", "A", True, ("a",)),
+                Field("title", "标题", False, ("title",)),
+                Field("parent_asin", "父级", False, ("parent",)),
+            ),
             metrics=(MetricSpec("a", "A", "count"),),
             ratios=(),
             diagnostics=Diagnostics("missing", "a", "ratio", "a", "a"),
+            entity=EntitySpec("a", "A", r"[A-Z0-9]{10}"),
         )
         with self.assertRaises(ValueError) as error:
             _check_template(broken)

@@ -125,6 +125,8 @@ tbody small { display: block; font-size: 11px; color: var(--muted); margin-top: 
 .explore-facts { display: grid; gap: 8px; margin-top: 13px; }
 .template-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .template-card strong { display: block; margin-top: 7px; font-size: 15px; }
+.template-picker { display: grid; gap: 4px; font-size: 12px; font-weight: 700; color: #45594e; }
+.template-picker select { background: #fff; border: 1px solid #bdcfc1; border-radius: 7px; padding: 6px 9px; font-size: 13px; font-weight: 400; }
 .template-card p { font-size: 13px; margin-top: 3px; }
 .file-grid { margin-top: 14px; }
 .file-panel { border: 1px solid #d9e5db; border-radius: 10px; margin: 0; padding: 12px; min-width: 0; color: #263c30; }

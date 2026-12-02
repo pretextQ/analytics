@@ -1,7 +1,7 @@
-import { useId, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import type { DragEvent, FormEvent } from 'react'
 import { ApiError, api } from './api'
-import type { Dashboard, DatePeriod, PeriodKey, Preview } from './api'
+import type { Dashboard, DatePeriod, PeriodKey, Preview, TemplateInfo } from './api'
 import { metricText, periodText } from './format'
 
 type Entry = DatePeriod & { file: File | null }
@@ -80,12 +80,27 @@ function FieldConfirmation({ preview, period }: { preview: Preview; period: Peri
 }
 
 export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) {
+  const [templates, setTemplates] = useState<TemplateInfo[]>([])
+  const [template, setTemplate] = useState('')
   const [entries, setEntries] = useState<Record<PeriodKey, Entry>>(initialEntries)
   const [preview, setPreview] = useState<Preview>()
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<Error>()
   const nameId = useId()
+  const templateId = useId()
+
+  useEffect(() => {
+    let active = true
+    api.templates().then(({ templates: list }) => {
+      if (!active) return
+      setTemplates(list)
+      setTemplate(current => current || list[0]?.key || '')
+    }).catch(() => {})
+    return () => { active = false }
+  }, [])
+
+  const active = templates.find(item => item.key === template)
 
   function show(value: Preview) {
     setPreview(value)
@@ -123,8 +138,7 @@ export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) 
       body.append(period + '_start', entry.start)
       body.append(period + '_end', entry.end)
     }
-    body.append('site', 'US')
-    body.append('currency', 'USD')
+    if (template) body.append('template', template)
     void perform(async () => show(await api.preview(body)))
   }
 
@@ -137,13 +151,20 @@ export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) 
     </header>
 
     <section className="card template-card">
-      <div><h2>分析模板</h2><strong>亚马逊商品周报</strong><p>按子 ASIN 汇总的销售与流量报表</p></div>
-      <span className="chip">美国站 · USD</span>
+      <div><h2>分析模板</h2>
+        <strong>{active?.name ?? '分析模板'}</strong>
+        <p>{active ? '按' + (active.metrics[0]?.label ?? '指标') + '等 ' + active.metrics.length + ' 项指标分析' : '选择要导入的报表模板'}</p></div>
+      <label className="template-picker" htmlFor={templateId}>报表模板
+        <select id={templateId} value={template} disabled={busy || Boolean(preview)}
+          onChange={event => setTemplate(event.target.value)}>
+          {templates.map(item => <option value={item.key} key={item.key}>{item.name}</option>)}
+        </select>
+      </label>
     </section>
 
     <form className="card" onSubmit={checkFiles} aria-busy={busy}>
       <h2>两期报表</h2>
-      <p>{preview ? '已识别子 ASIN、订购件数、会话数和销售额。' : '分别上传对照期和本期的 CSV。两份报表应使用同一站点和币种。'}</p>
+      <p>{preview ? '已识别必需列与指标。' : '分别上传对照期和本期的 CSV。两份报表应使用同一站点和币种。'}</p>
       <div className="file-grid">
         {periods.map(period => preview
           ? <FieldConfirmation key={period} preview={preview} period={period} />
@@ -181,7 +202,7 @@ export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) 
             onClick={() => void perform(async () => onSave(await api.save(preview, name)))}>保存并生成看板</button>
         </> : <>
           <button type="button" className="button" disabled={busy}
-            onClick={() => void perform(async () => show(await api.demo()))}>使用示例数据</button>
+            onClick={() => void perform(async () => show(await api.demo(template || undefined)))}>使用示例数据</button>
           <button type="submit" className="button primary" disabled={busy}>预览报表</button>
         </>}
         {busy && <span role="status" className="busy-caption">正在处理…</span>}

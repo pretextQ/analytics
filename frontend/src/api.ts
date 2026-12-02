@@ -37,6 +37,7 @@ type Report = Omit<DashboardSummary, 'id' | 'created_at'> & {
   warnings: string[]
   config: DashboardConfig
   metrics: MetricSpec[]
+  entity: { key: string; label: string }
   analysis: {
     totals: Comparison
     products: Product[]

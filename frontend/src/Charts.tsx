@@ -73,10 +73,11 @@ function Chart({ option, label, onProduct }: ChartProps) {
   return <div className="chart" role="img" aria-label={label} ref={container} />
 }
 
-export function ChangeChart({ products, metric, spec, onProduct }: {
+export function ChangeChart({ products, metric, spec, entityLabel, onProduct }: {
   products: Product[]
   metric: string
   spec?: MetricSpec
+  entityLabel: string
   onProduct: ChartProps['onProduct']
 }) {
   const option = useMemo<EChartsOption>(() => {
@@ -97,8 +98,8 @@ export function ChangeChart({ products, metric, spec, onProduct }: {
         }),
       }],
     }
-  }, [products, metric, spec])
-  return <Chart label={'各子 ASIN 的两期' + (spec?.label ?? metric) + '变化条形图'} onProduct={onProduct} option={option} />
+  }, [products, metric, spec, entityLabel])
+  return <Chart label={'各' + entityLabel + '的两期' + (spec?.label ?? metric) + '变化条形图'} onProduct={onProduct} option={option} />
 }
 
 export function CompositionChart({ products, metric, spec, onProduct }: {
@@ -148,10 +149,11 @@ export function CompositionChart({ products, metric, spec, onProduct }: {
   </div>
 }
 
-export function CompareChart({ products, metric, spec, onProduct }: {
+export function CompareChart({ products, metric, spec, entityLabel, onProduct }: {
   products: Product[]
   metric: string
   spec?: MetricSpec
+  entityLabel: string
   onProduct: ChartProps['onProduct']
 }) {
   const key = metric
@@ -172,6 +174,6 @@ export function CompareChart({ products, metric, spec, onProduct }: {
         { name: '本期', type: 'bar', barMaxWidth: 15, data: makeData('current') },
       ],
     }
-  }, [products, metric, spec])
-  return <Chart label={'按子 ASIN 对比两期' + (spec?.label ?? metric) + '的条形图'} onProduct={onProduct} option={option} />
+  }, [products, metric, spec, entityLabel])
+  return <Chart label={'按' + entityLabel + '对比两期' + (spec?.label ?? metric) + '的条形图'} onProduct={onProduct} option={option} />
 }

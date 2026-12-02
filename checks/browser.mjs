@@ -152,12 +152,38 @@ try {
     assert.equal(config.explore_chart, 'pie');
   };
   await assertConfig();
+
+  await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
+  await page.getByLabel('报表模板').selectOption({ label: '亚马逊美国站广告活动周报' });
+  await page.getByRole('button', { name: /使用(?:示例|模拟)数据/ }).click();
+  await page.getByText(/amazon-ads-current\.csv/).first().waitFor();
+  await page.getByRole('button', { name: /保存.*(?:看板|报表)|生成看板/ }).click();
+  await page.getByRole('heading', { name: /^亚马逊美国站广告活动周报/ }).waitFor();
+  await page.getByText(/广告花费/).first().waitFor();
+  await page.getByText(/ACOS/).first().waitFor();
+  await page.getByRole('heading', { name: /广告活动明细/ }).waitFor();
+  assert.equal((await saved()).length, 2, 'ads dashboard was not saved');
+  await page.getByRole('link', { name: '数据探索' }).click();
+  await page.getByRole('button', { name: '点击量' }).click();
+  await page.waitForResponse((response) => response.url().endsWith('/config') && response.ok());
+  await page.getByRole('navigation').getByRole('link', { name: '分析看板', exact: true }).click();
+  await page.getByRole('heading', { name: /^亚马逊美国站广告活动周报/ }).waitFor();
+
+  const usBoard = boards[0].id;
+  await page.evaluate((id) => { window.location.hash = '#/dashboard/' + id }, usBoard);
+  await page.getByRole('heading', { name: '重命名核对', exact: true }).waitFor();
+
   await stop(server);
   await startApi();
+  await page.evaluate((id) => { window.location.hash = '#/explore/' + id }, usBoard);
   await page.reload();
   await page.getByRole('heading', { name: /^数据探索$/ }).waitFor();
   await page.getByRole('button', { name: '饼图', pressed: true }).waitFor();
   await assertConfig();
+  const adsBoard = (await saved()).find((item) => item.name.startsWith('亚马逊美国站广告活动周报'));
+  assert.ok(adsBoard, 'ads dashboard did not survive restart');
+  const adsConfig = (await (await fetch(`${api}/dashboards/${adsBoard.id}`)).json()).config;
+  assert.equal(adsConfig.explore_metric, 'clicks');
   assert.deepEqual(crashes, []);
   console.log('Chromium confirmed upload errors, previews, save, product detail, exploration and recovery after restart.');
 } finally {

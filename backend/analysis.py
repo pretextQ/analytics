@@ -181,6 +181,7 @@ def dashboard_view(report: Report, name: str, config: dict, template: ReportTemp
         "fields": report.fields,
         "warnings": report.warnings,
         "config": config,
+        "entity": {"key": template.entity.key, "label": template.entity.label},
         "metrics": [
             {"key": spec.key, "label": spec.label, "kind": spec.kind, "ratio": False}
             for spec in template.metrics

@@ -16,10 +16,16 @@ class MetricSpec:
     kind: str
     definition: str = ""
 
-    def parse(self, value: str) -> int:
-        from .reports import _integer, _money
+    def parse(self, value: str, ratio_denominators: frozenset[str] = frozenset(), **kwargs) -> int:
+        from .reports import _decimal, _integer, _money, _percent
 
-        return _money(value) if self.kind == "money" else _integer(value)
+        if self.kind == "money":
+            return _money(value)
+        if self.kind == "ratio":
+            return _percent(value)
+        if self.kind == "decimal":
+            return _decimal(value)
+        return _integer(value)
 
 
 @dataclass(frozen=True)
