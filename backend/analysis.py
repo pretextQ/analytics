@@ -252,8 +252,36 @@ def analyze(report: Report, rules_version: str = RULES_VERSION, template: Report
     }
 
 
-def _daily_totals(rows, day: date, template: ReportTemplate) -> dict:
-    return {spec.key: sum(row.metrics.get(spec.key, 0) for row in rows if row.day == day) for spec in template.metrics}
+def _period_series(rows, template: ReportTemplate) -> tuple[list[date], dict]:
+    """Accumulate one period's daily totals in a single pass.
+
+    The previous implementation rescanned every row for each (day, metric)
+    pair, which is quadratic in the number of days. Adding raw metrics per day
+    first and deriving ratios from those totals afterwards keeps the same
+    output while touching each row once.
+
+    Ratios are computed from the day's summed numerator and denominator, not
+    from an average of row-level ratios, so a zero denominator stays null.
+    """
+
+    totals: dict[date, dict[str, int]] = {}
+    for row in rows:
+        if row.day is None:
+            continue
+        bucket = totals.get(row.day)
+        if bucket is None:
+            bucket = totals[row.day] = {spec.key: 0 for spec in template.metrics}
+        for spec in template.metrics:
+            bucket[spec.key] += row.metrics.get(spec.key, 0)
+    days = sorted(totals)
+    series: dict[str, list] = {
+        spec.key: [totals[day][spec.key] for day in days] for spec in template.metrics
+    }
+    for spec in template.ratios:
+        series[spec.key] = [
+            None if (value := spec.compute(totals[day])) is None else float(value) for day in days
+        ]
+    return days, series
 
 
 def _timeseries(report: Report, template: ReportTemplate) -> dict:
@@ -261,29 +289,8 @@ def _timeseries(report: Report, template: ReportTemplate) -> dict:
 
     if not template.daily:
         return {"available": False, "days": [], "series": {}, "previous": {"days": [], "series": {}}}
-    days = sorted({row.day for row in report.current.rows if row.day is not None})
-    series = {
-        spec.key: [_daily_totals(report.current.rows, day, template)[spec.key] for day in days]
-        for spec in template.metrics
-    }
-    for spec in template.ratios:
-        series[spec.key] = [
-            spec.compute(_daily_totals(report.current.rows, day, template)) for day in days
-        ]
-        series[spec.key] = [
-            float(value) if value is not None else None for value in series[spec.key]
-        ]
-    previous_days = sorted({row.day for row in report.previous.rows if row.day is not None})
-    previous_series = {
-        spec.key: [_daily_totals(report.previous.rows, day, template)[spec.key] for day in previous_days]
-        for spec in template.metrics
-    }
-    for spec in template.ratios:
-        previous_series[spec.key] = [
-            None if (value := spec.compute(_daily_totals(report.previous.rows, day, template))) is None
-            else float(value)
-            for day in previous_days
-        ]
+    days, series = _period_series(report.current.rows, template)
+    previous_days, previous_series = _period_series(report.previous.rows, template)
     return {
         "available": bool(days),
         "days": [day.isoformat() for day in days],

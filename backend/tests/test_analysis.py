@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 from unittest import TestCase
 
 from backend.analysis import analyze
@@ -63,6 +63,42 @@ class AnalysisTests(TestCase):
             ["本期销售额为 $120.00，上期为 $100.00，持平或上升。"],
             "a rise must not be described as a decline",
         )
+
+    def test_single_pass_series_matches_the_reference_scan(self):
+        """The one-pass aggregation must reproduce the per-day rescan exactly."""
+
+        from backend.analysis import _period_series
+        from backend.reports import AMAZON_DAILY
+
+        days = [date(2026, 11, 23) + timedelta(days=offset) for offset in range(4)]
+        rows = []
+        for index, day in enumerate(days):
+            for entity, sessions in (("A", 10), ("B", 0), ("C", 40 + index)):
+                rows.append(ProductRow(entity, entity, "", {
+                    "sales_cents": 100 * (index + 1), "units": index, "sessions": sessions,
+                }, day))
+
+        def reference(period_rows):
+            """The original implementation: rescan every row for every day."""
+
+            present = sorted({row.day for row in period_rows if row.day is not None})
+            totals = {
+                spec.key: [
+                    sum(row.metrics.get(spec.key, 0) for row in period_rows if row.day == day)
+                    for day in present
+                ]
+                for spec in AMAZON_DAILY.metrics
+            }
+            for spec in AMAZON_DAILY.ratios:
+                totals[spec.key] = [
+                    None if (value := spec.compute({
+                        key: totals[key][index] for key in AMAZON_DAILY.metric_keys
+                    })) is None else float(value)
+                    for index, _day in enumerate(present)
+                ]
+            return present, totals
+
+        self.assertEqual(_period_series(rows, AMAZON_DAILY), reference(rows))
 
     def test_parent_is_null_when_no_template_column_supplies_it(self):
         products = analyze(self.report())["products"]
