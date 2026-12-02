@@ -35,12 +35,20 @@ def safe_text(value: str) -> str:
     return value
 
 
-def _decimal(cents: int) -> str:
-    """Render integer cents as a plain decimal, without a currency symbol."""
+def _decimal(cents) -> str:
+    """Render cents as a plain decimal, without a currency symbol.
 
-    sign = "-" if cents < 0 else ""
-    magnitude = abs(cents)
-    return f"{sign}{magnitude // 100}.{magnitude % 100:02d}"
+    Imported metrics are integer cents, but a derived average (such as an
+    average order value) is fractional, so both shapes are accepted.
+    """
+
+    if isinstance(cents, Fraction):
+        cents = float(cents)
+    if isinstance(cents, int):
+        sign = "-" if cents < 0 else ""
+        magnitude = abs(cents)
+        return f"{sign}{magnitude // 100}.{magnitude % 100:02d}"
+    return f"{cents / 100:.2f}"
 
 
 def _ratio(value: Fraction | None) -> str:
@@ -59,10 +67,13 @@ def _writer() -> tuple[io.StringIO, "csv.writer"]:
 
 
 def _metric_columns(template: ReportTemplate) -> list[tuple[str, str, str]]:
-    """(key, header suffix, kind) for every metric, ratios last."""
+    """(key, header suffix, kind) for every metric, derived ones last."""
 
     return [(spec.key, spec.label, spec.kind) for spec in template.metrics] + [
-        (spec.key, spec.label, "ratio") for spec in template.ratios
+        # A share exports as a percentage; an average exports in its own unit so
+        # a spreadsheet can keep computing with it.
+        (spec.key, spec.label, "ratio" if spec.is_ratio else spec.unit)
+        for spec in template.ratios
     ]
 
 
@@ -73,6 +84,9 @@ def _cell(kind: str, value) -> str:
         return _decimal(value)
     if kind == "ratio":
         return _ratio(value)
+    if kind == "count" and isinstance(value, Fraction):
+        # Derived averages arrive as Fractions; write plain decimal text.
+        return f"{float(value):.2f}"
     return str(value)
 
 

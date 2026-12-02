@@ -8,14 +8,22 @@ export const periodText = ({ start, end }: { start: string; end: string }) => st
 export const ratioText = (value: number) => percent.format(value)
 export const productName = (product: Product) => product.title || product.entity
 
+/**
+ * Render a metric in its declared unit.
+ *
+ * Imported money is integer cents, but a derived average (average order value,
+ * price per unit) is fractional cents, so the tail is rounded rather than
+ * truncated — otherwise $29.1535 would print as $29.15 with a wrong cent.
+ */
 export function metricText(spec: MetricSpec | undefined, value: number | null) {
   if (value === null || value === undefined) return '—'
   if (spec?.kind === 'money') {
-    const absolute = Math.abs(value)
-    return (value < 0 ? '−' : '') + '$' + count.format(Math.trunc(absolute / 100)) + '.'
-      + String(absolute % 100).padStart(2, '0')
+    const rounded = Math.round(Math.abs(value))
+    return (value < 0 ? '−' : '') + '$' + count.format(Math.floor(rounded / 100)) + '.'
+      + String(rounded % 100).padStart(2, '0')
   }
   if (spec?.kind === 'ratio') return ratioText(value)
+  if (!Number.isInteger(value)) return count.format(Number(value.toFixed(2)))
   return count.format(value)
 }
 

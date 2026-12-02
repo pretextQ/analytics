@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path, PureWindowsPath
 
-from .models import MetricSpec, Period, ProductRow, RatioSpec, Report, inline_label
+from .models import DERIVED_KINDS, MetricSpec, Period, ProductRow, RatioSpec, Report, inline_label
 
 MAX_FILE_BYTES = 12 * 1024 * 1024
 MAX_ROWS = 20_000
@@ -364,11 +364,14 @@ STOREFRONT_SKU_DAILY = ReportTemplate(
         MetricSpec("units", "销量", "count", "按 SKU 与日期汇总的售出件数。"),
         MetricSpec("orders", "订单数", "count", "按 SKU 与日期汇总的订单笔数。"),
     ),
-    # Every RatioSpec is rendered as a percentage, and this source has no share
-    # to report: an average order value is money per order, not a ratio. Without
-    # a conversion ratio the decline narrative has nothing to point at, so the
-    # template declares no diagnostics either, like the inventory template.
-    ratios=(),
+    ratios=(
+        # Average order value is money per order, so it is a mean: rendered as
+        # currency and compared as a relative change, never as a percentage.
+        RatioSpec("average_order", "客单价", "sales_cents", "orders",
+                  "成交金额 ÷ 订单数。订单数为 0 时无值。", kind="mean", unit="money"),
+    ),
+    # The decline narrative needs a share to point at, and this source has
+    # none, so it stays off rather than narrating an average.
     diagnostics=None,
 )
 
@@ -614,14 +617,25 @@ def _check_template(template: ReportTemplate) -> None:
     missing = sorted(item for item in referenced if item and item not in field_keys)
     if missing:
         raise ValueError(f"Template {template.key} references undeclared fields: {', '.join(missing)}")
-    ratio_keys = {spec.key for spec in template.ratios}
+    for spec in template.ratios:
+        if spec.kind not in DERIVED_KINDS:
+            raise ValueError(
+                f"Template {template.key} declares an unknown derived kind for {spec.key}: {spec.kind}"
+            )
+        if spec.unit not in ("money", "count"):
+            raise ValueError(
+                f"Template {template.key} declares an unknown unit for {spec.key}: {spec.unit}"
+            )
     if template.diagnostics is not None:
         used = {
             template.diagnostics.primary, template.diagnostics.traffic,
             template.diagnostics.unit_price_numerator, template.diagnostics.unit_price_denominator,
         }
         missing = sorted(used - set(template.metric_keys))
-        if template.diagnostics.conversion not in ratio_keys:
+        # The conversion step of the decline narrative must be a share: an
+        # average per unit does not explain why volume moved.
+        shares = {spec.key for spec in template.ratios if spec.is_ratio}
+        if template.diagnostics.conversion not in shares:
             missing.append(template.diagnostics.conversion)
         if missing:
             raise ValueError(f"Template {template.key} diagnostics reference unknown metrics: {', '.join(missing)}")

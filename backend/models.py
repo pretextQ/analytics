@@ -34,6 +34,17 @@ class MetricSpec:
         return _integer(value)
 
 
+# How a derived metric is presented and compared.
+#
+#   ratio  - a share of the whole: rendered as a percentage, and its change is
+#            shown in percentage points (单位会话销量比, ACOS, 点击率).
+#   mean   - an average per unit: money per order, money per unit, units per SKU.
+#            It uses the numerator's own unit, and its change is a relative
+#            percentage, because "3 percentage points of an average price" means
+#            nothing to a reader.
+DERIVED_KINDS = ("ratio", "mean")
+
+
 @dataclass(frozen=True)
 class RatioSpec:
     """A metric derived from two imported metrics of the same row."""
@@ -43,12 +54,23 @@ class RatioSpec:
     numerator: str
     denominator: str
     definition: str = ""
+    # "ratio" for shares, "mean" for averages such as average order value.
+    kind: str = "ratio"
+    # Display unit of a mean: "money" renders cents as currency, anything else
+    # renders a count. Ignored for ratios, which are always percentages.
+    unit: str = "money"
 
     def compute(self, values: Mapping[str, int]) -> Optional[Fraction]:
         denominator = values.get(self.denominator, 0)
         if not denominator:
             return None
         return Fraction(values.get(self.numerator, 0), denominator)
+
+    @property
+    def is_ratio(self) -> bool:
+        """True when the value is a share of a whole rather than an average."""
+
+        return self.kind == "ratio"
 
 
 class ZeroMetrics(Mapping[str, int]):

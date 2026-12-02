@@ -132,8 +132,9 @@ def self_labels(template: ReportTemplate, key: str) -> dict:
 
     for spec in (*template.metrics, *template.ratios):
         if spec.key == key:
-            kind = "ratio" if spec in template.ratios else spec.kind
-            return {"key": spec.key, "label": spec.label, "kind": kind, "ratio": spec in template.ratios}
+            derived = spec in template.ratios
+            kind = ("ratio" if spec.is_ratio else spec.unit) if derived else spec.kind
+            return {"key": spec.key, "label": spec.label, "kind": kind, "ratio": derived and spec.is_ratio}
     return {"key": key, "label": key, "kind": "count", "ratio": False}
 
 
@@ -261,7 +262,8 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
                     {"key": spec.key, "label": spec.label, "kind": spec.kind, "ratio": False}
                     for spec in item.metrics
                 ] + [
-                    {"key": spec.key, "label": spec.label, "kind": "ratio", "ratio": True}
+                    {"key": spec.key, "label": spec.label,
+                     "kind": "ratio" if spec.is_ratio else spec.unit, "ratio": spec.is_ratio}
                     for spec in item.ratios
                 ],
                 "fields": [
@@ -498,8 +500,21 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
         return dashboard
 
     def _check_metric(values: dict, template: ReportTemplate) -> dict:
+        """Accept any metric the template can chart.
+
+        Derived metrics are chartable too, except a share: the pie chart would
+        compare shares of different wholes. An average (money or units per unit)
+        charts fine, so it stays available.
+        """
+
         metric = values.get("explore_metric")
-        if metric is not None and metric not in template.metric_keys:
+        if metric is None:
+            return values
+        ratios = {spec.key: spec for spec in template.ratios}
+        allowed = metric in template.metric_keys or (
+            metric in ratios and not ratios[metric].is_ratio
+        )
+        if not allowed:
             raise ReportValidationError([issue("both", "请选择该模板支持的探索指标。", field="探索指标")])
         return values
 

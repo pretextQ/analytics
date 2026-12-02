@@ -17,7 +17,12 @@ DECLINE_THRESHOLD = Fraction(-1, 10)
 def _row_metrics(row: ProductRow, template: ReportTemplate) -> dict:
     metrics = {spec.key: row.metrics.get(spec.key, 0) for spec in template.metrics}
     for spec in template.ratios:
-        metrics[spec.key] = spec.compute(row.metrics)
+        value = spec.compute(row.metrics)
+        # Shares keep full precision as Fractions; an average is money or units
+        # per unit, so round it once here to keep JSON and prose agreeing.
+        if value is not None and not spec.is_ratio:
+            value = Fraction(round(value * 100), 100)
+        metrics[spec.key] = value
     return metrics
 
 
@@ -74,6 +79,19 @@ def _percent_text(ratio) -> str:
     return f"{float(ratio) * 100:.2f}%"
 
 
+def _mean_text(spec, value) -> str:
+    """Render an average in the unit of its numerator, not as a share."""
+
+    if value is None:
+        return "—"
+    amount = float(value)
+    if spec.unit == "money":
+        return _money_text(int(round(amount)))
+    if spec.unit == "count":
+        return f"{amount:,.2f}"
+    return f"{amount:,.2f}"
+
+
 def _value_text(template: ReportTemplate, key: str, value) -> str:
     """Format one metric value using the template's declared kind."""
 
@@ -82,7 +100,9 @@ def _value_text(template: ReportTemplate, key: str, value) -> str:
             return _money_text(value) if spec.kind == "money" else f"{value:,}"
     for spec in template.ratios:
         if spec.key == key:
-            return "—" if value is None else _percent_text(value)
+            if value is None:
+                return "—"
+            return _percent_text(value) if spec.is_ratio else _mean_text(spec, value)
     return f"{value}"
 
 
@@ -110,7 +130,10 @@ def default_config(template: ReportTemplate) -> dict:
         "rules_version": rules_version_for(template),
         "metric_labels": template.labels,
         "metric_definitions": template.definitions,
-        "explore_metrics": [spec.key for spec in template.metrics],
+        # Shares are excluded: they describe a part of a whole, so the explore
+        # pie would compare unrelated wholes. Averages are fine to chart.
+        "explore_metrics": [spec.key for spec in template.metrics]
+        + [spec.key for spec in template.ratios if not spec.is_ratio],
     }
 
 
@@ -519,7 +542,10 @@ def dashboard_view(report: Report, name: str, config: dict, template: ReportTemp
             {"key": spec.key, "label": spec.label, "kind": spec.kind, "ratio": False}
             for spec in template.metrics
         ] + [
-            {"key": spec.key, "label": spec.label, "kind": "ratio", "ratio": True}
+            # kind drives formatting; ratio marks a share, so an average keeps
+            # kind "money"/"count" and is compared relatively.
+            {"key": spec.key, "label": spec.label,
+             "kind": "ratio" if spec.is_ratio else spec.unit, "ratio": spec.is_ratio}
             for spec in template.ratios
         ],
         "analysis": analysis,

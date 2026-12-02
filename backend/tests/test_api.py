@@ -517,6 +517,50 @@ class ReportApiTests(TestCase):
         self.assertEqual(stored["config"]["rules_version"], "storefront-v1")
         self.assertEqual(stored["site"], "US")
 
+    def test_derived_average_is_money_not_a_percentage(self):
+        """A derived metric may be an average, not only a share.
+
+        Average order value used to inherit the ratio rendering, which printed
+        it as 253595.89%. A mean keeps the numerator's unit and is compared as
+        a relative change instead of percentage points.
+        """
+
+        preview = self.client.post("/api/preview/demo?template=storefront-sku-daily-v1")
+        self.assertEqual(preview.status_code, 200, preview.text)
+        body = preview.json()
+        kinds = {item["key"]: (item["kind"], item["ratio"]) for item in body["metrics"]}
+        self.assertEqual(kinds["average_order"], ("money", False))
+        self.assertIn("average_order", body["config"]["explore_metrics"])
+
+        totals = body["analysis"]["totals"]
+        # 33322.50 over 1143 orders is 29.1535..., kept to two decimals.
+        self.assertEqual(totals["current"]["average_order"], 2915.35)
+        change = totals["changes"]["average_order"]
+        self.assertAlmostEqual(change["absolute"], -77.08, places=2)
+        self.assertIsNotNone(change["relative"])
+
+        # The same metric stays a share elsewhere: Amazon conversion is a ratio.
+        amazon = self.client.post("/api/preview/demo").json()
+        conversions = {item["key"]: item for item in amazon["metrics"]}
+        self.assertEqual((conversions["conversion"]["kind"], conversions["conversion"]["ratio"]),
+                         ("ratio", True))
+
+    def test_derived_average_exports_in_its_own_unit(self):
+        """The CSV writes an average as money, and a share as a percentage."""
+
+        board = self.save_demo("storefront-sku-daily-v1", "均价导出")
+        response = self.client.post(f"/api/dashboards/{board['id']}/export", json={"limit": 50})
+        self.assertEqual(response.status_code, 200, response.text)
+        header = response.text.splitlines()[0]
+        self.assertIn("客单价", header)
+        first = response.text.splitlines()[1].split(",")
+        self.assertTrue(any(cell == "" or (cell.replace(".", "", 1).isdigit()) for cell in first))
+
+        amazon = self.save_demo("amazon-us-sales-traffic-v1", "占比导出")
+        ratio_response = self.client.post(f"/api/dashboards/{amazon['id']}/export", json={"limit": 50})
+        self.assertEqual(ratio_response.status_code, 200, ratio_response.text)
+        self.assertIn("%", ratio_response.text, "a share must still export as a percentage")
+
     def test_unknown_marketplace_reports_the_template_requirement(self):
         """A rejected marketplace names the template's own site and aliases.
 
