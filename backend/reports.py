@@ -79,6 +79,10 @@ class ReportTemplate:
     # sessions) add up; stock levels (inventory) do not, so they take the last
     # recorded day for each entity in the period.
     aggregation: str = "sum"
+    # Source columns that may repeat for one entity on one day and must be
+    # summed into a single row. The advertised-product report has one row per
+    # ad group, so the same ASIN appears several times per day.
+    rollup_field: str = ""
 
     @property
     def daily(self) -> bool:
@@ -199,6 +203,59 @@ AMAZON_DAILY = ReportTemplate(
     link_metric="sales_cents",
 )
 
+AMAZON_ADS_PRODUCT = ReportTemplate(
+    key="amazon-ads-product-v1",
+    name="亚马逊美国站广告商品日报",
+    site="US",
+    currency="USD",
+    entity=EntitySpec("asin", "子 ASIN", r"[A-Z0-9]{10}"),
+    title_field="",
+    parent_field="",
+    marketplace_field="",
+    currency_field="currency",
+    date_field="date",
+    link_metric="spend_cents",
+    fields=(
+        Field("date", "日期", True, ("Date", "日期", "开始日期")),
+        Field("asin", "子 ASIN", True, (
+            "Advertised ASIN", "Advertised ASIN (Informational only)", "广告 ASIN", "推广 ASIN",
+        )),
+        Field("spend_cents", "广告花费", True, ("Spend", "Cost", "广告花费", "花费")),
+        Field("sales_cents", "广告销售额", True, (
+            "7 Day Total Sales ", "Sales", "广告销售额", "销售额", "7天总销售额",
+        )),
+        Field("clicks", "点击量", True, ("Clicks", "点击量", "点击次数")),
+        Field("impressions", "曝光量", True, ("Impressions", "曝光量", "展示次数")),
+        Field("units", "广告订单件数", True, (
+            "7 Day Total Units (#)", "Units", "广告订单件数", "7天总件数",
+        )),
+        Field("ad_group", "广告组", False, ("Ad Group Name", "Ad group", "广告组", "广告组名称")),
+        Field("currency", "币种", False, ("Currency", "币种", "货币")),
+    ),
+    metrics=(
+        MetricSpec("spend_cents", "广告花费", "money", "按 ASIN 与日期汇总广告花费，以美分保存。"),
+        MetricSpec(
+            "sales_cents", "广告销售额", "money",
+            "按 ASIN 与日期汇总的广告归因销售额，以美分保存。归因按广告点击日期统计，"
+            "可能与商品报表的销售额口径不同。",
+        ),
+        MetricSpec("clicks", "点击量", "count", "按 ASIN 与日期汇总广告点击次数。"),
+        MetricSpec("impressions", "曝光量", "count", "按 ASIN 与日期汇总广告曝光次数。"),
+        MetricSpec("units", "广告订单件数", "count", "按 ASIN 与日期汇总广告带来的订单件数。"),
+    ),
+    ratios=(
+        RatioSpec("acos", "ACOS", "spend_cents", "sales_cents", "广告花费 ÷ 广告销售额。销售额为 0 时无值。"),
+        RatioSpec("ctr", "点击率", "clicks", "impressions", "点击量 ÷ 曝光量。曝光为 0 时无值。"),
+        RatioSpec("cvr", "点击转化率", "units", "clicks", "订单件数 ÷ 点击量。点击为 0 时无值。"),
+    ),
+    # Traffic is impressions, conversion is CTR, and cost per click explains
+    # spend movement; ACOS is derived from spend over attributed sales.
+    diagnostics=Diagnostics("spend_cents", "impressions", "ctr", "spend_cents", "clicks"),
+    # One row per ad group: the same ASIN appears several times on one day.
+    rollup_field="ad_group",
+)
+
+
 AMAZON_INVENTORY = ReportTemplate(
     key="amazon-us-inventory-v1",
     name="亚马逊美国站每日库存",
@@ -233,6 +290,7 @@ TEMPLATES: dict[str, ReportTemplate] = {
     AMAZON_ADS.key: AMAZON_ADS,
     AMAZON_DAILY.key: AMAZON_DAILY,
     AMAZON_INVENTORY.key: AMAZON_INVENTORY,
+    AMAZON_ADS_PRODUCT.key: AMAZON_ADS_PRODUCT,
 }
 
 
@@ -284,6 +342,32 @@ def _decode(contents: bytes) -> str:
         return contents.decode("utf-8-sig")
     except UnicodeDecodeError:
         return contents.decode("cp1252")
+
+
+def _merge_rows(rows: list[ProductRow]) -> list[ProductRow]:
+    """Sum rows that share an entity and a day into one row.
+
+    Used by templates whose source lists one row per ad group, so the same
+    ASIN legitimately appears several times on one day. Merging happens after
+    parsing, so the values are already integers and simply add up; text
+    columns keep their first occurrence because a repeated ASIN carries the
+    same title on every row.
+    """
+
+    merged: dict[tuple[str, date | None], ProductRow] = {}
+    for row in rows:
+        key = (row.entity, row.day)
+        seen = merged.get(key)
+        if seen is None:
+            merged[key] = ProductRow(
+                row.entity, row.title, row.parent_asin, dict(row.metrics), row.day,
+            )
+        else:
+            seen.metrics.update({
+                metric: seen.metrics.get(metric, 0) + value
+                for metric, value in row.metrics.items()
+            })
+    return list(merged.values())
 
 
 def _read_csv(contents: bytes, period: str) -> tuple[list[str], list[list[str]], list[int]]:
@@ -504,7 +588,13 @@ def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) ->
             raise ReportValidationError(date_errors[:MAX_ERRORS])
         values[template.date_field] = values.index.map(parsed_dates)
         days = parsed_dates
-        duplicate_rows = values.duplicated(subset=[entity.key, template.date_field], keep="first")
+        # A template with a rollup column reports one row per ad group, so a
+        # repeated entity/day is expected and merged after parsing instead.
+        duplicate_rows = values.duplicated(
+            subset=[entity.key, template.date_field], keep="first",
+        ) & False if template.rollup_field else values.duplicated(
+            subset=[entity.key, template.date_field], keep="first",
+        )
     else:
         duplicate_rows = values[entity.key].duplicated(keep="first")
     first_rows = values.loc[~duplicate_rows].reset_index().set_index(
@@ -544,6 +634,8 @@ def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) ->
             rows.append(ProductRow(key, title, parent.upper() if parent else "", parsed, day))
     if errors:
         raise ReportValidationError(errors)
+    if template.rollup_field:
+        rows = _merge_rows(rows)
     for spec in template.metrics:
         if sum(row.metrics.get(spec.key, 0) for row in rows) > MAX_INTEGER:
             errors.append(issue(period, "列合计过大，请检查导出数据。", field=field_labels[spec.key]))
@@ -632,6 +724,7 @@ DEMO_FILES = {
     AMAZON_ADS.key: ("amazon-ads-current.csv", "amazon-ads-previous.csv"),
     AMAZON_DAILY.key: ("amazon-daily-current.csv", "amazon-daily-previous.csv"),
     AMAZON_INVENTORY.key: ("amazon-inventory-current.csv", "amazon-inventory-previous.csv"),
+    AMAZON_ADS_PRODUCT.key: ("amazon-ads-product-current.csv", "amazon-ads-product-previous.csv"),
 }
 DEMO_DATES = ((date(2026, 11, 23), date(2026, 11, 29)), (date(2026, 11, 16), date(2026, 11, 22)))
 

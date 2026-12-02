@@ -286,11 +286,17 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 
 **未完成**：4 周或 12 周多期趋势。批次模型已经能按 `start_date` 排序取连续周期，但趋势图、按周期切换的对比基期和对应接口都还没有实现，属于下一阶段工作。
 
-### 9.5 商品级广告联动
+### 9.5 商品级广告联动 ✅ 已完成
 
-现有广告模板按活动汇总。新增商品级分析时，以 Amazon Ads 的按日商品广告报表为输入，用脱敏样例确认列名和粒度。站点和币种一致时，按 ASIN 与日期对照广告花费、销售和库存。先交付广告花费与销售额的双表联动，再扩展到销售、广告、库存同看。 [现有模板](../backend/reports.py) · [Amazon Ads 商品报表](https://advertising.amazon.com/help/GYNVHW8R4QPYUS9H)
+新增 `amazon-ads-product-v1`「亚马逊美国站广告商品日报」模板，以 Amazon Ads 的 Advertised product 报表为输入，按 **ASIN 与日期** 汇总广告花费、广告销售额、点击、曝光和订单件数，并提供 ACOS、点击率、点击转化率三个派生比率。 [模板定义](../backend/reports.py) · [样例数据](../samples/amazon-ads-product-current.csv)
 
-同一个 ASIN 同日可能来自多个广告活动。先按源表维度识别重复记录，再按 ASIN 和日期汇总金额、点击等可加指标，使用汇总值计算比率。广告归因销售单独标注统计口径，因为它按广告互动日期统计，并可能包含其他 ASIN 的成交。 [Amazon Ads 归因口径](https://advertising.amazon.com/help/GX7KDKHMWQYMJ385)
+**同一 ASIN 同日多行**。商品广告报表每个广告组一行，同一 ASIN 在同一天会重复出现。模板声明 `rollup_field` 后，解析阶段不再把重复的实体／日期当作错误，而是在解析完成、金额已转成整数之后按 `(实体, 日期)` 合并：可加指标相加，文本列取首次出现的值。比率由合并后的分子分母计算，不是逐行比率的平均值。没有声明 `rollup_field` 的模板仍然拒绝重复行，原有校验没有放松。
+
+**联动**。站点与币种一致时，广告看板可与每日销售、每日库存看板按 ASIN 与日期联动，形成「广告花费 × 销售额」与「广告花费 × 可售库存」两种双轴视图，也可与 CSV 导出配合做三期核对。示例数据三个 ASIN 各 7 天，两种联动都是 21 个匹配点。
+
+**口径标注**。广告销售额是**归因销售**：按广告点击日期统计，且可能包含其他 ASIN 的成交，与商品报表的销售额口径不同。指标定义在界面的口径说明中展示，导出文件也保留原始数值不做换算。 [Amazon Ads 商品报表](https://advertising.amazon.com/help/GYNVHW8R4QPYUS9H) · [归因口径](https://advertising.amazon.com/help/GX7KDKHMWQYMJ385)
+
+验收由 `test_ads_product.py` 覆盖：广告组行合并成每 ASIN 每天一行、可加指标等于各行之和、ACOS 由汇总值导出、无 `rollup_field` 的模板仍拒绝重复行、与销售和库存两种联动各有 21 个匹配点、导出包含广告指标。浏览器回归会真实导入该模板并保存看板。
 
 ## 10. Review 关注点
 

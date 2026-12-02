@@ -222,6 +222,17 @@ try {
   await page.getByRole('navigation').getByRole('link', { name: '分析看板', exact: true }).click();
   await page.getByRole('heading', { name: /^亚马逊美国站广告活动周报/ }).waitFor();
 
+  // Product-level ads: one ASIN appears in several ad groups per day and must
+  // roll up into a single row before it can join sales or stock by day.
+  await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
+  await page.getByLabel('报表模板').selectOption({ label: '亚马逊美国站广告商品日报' });
+  await page.getByRole('button', { name: /使用(?:示例|模拟)数据/ }).click();
+  await page.getByText(/amazon-ads-product-current\.csv/).first().waitFor();
+  await page.getByRole('button', { name: /保存.*(?:看板|报表)|生成看板/ }).click();
+  await page.getByRole('heading', { name: /^亚马逊美国站广告商品日报/ }).waitFor();
+  await page.getByRole('heading', { name: '子 ASIN 明细' }).waitFor();
+  assert.equal((await saved()).length, 4, 'ads product dashboard was not saved');
+
   await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
   await page.getByLabel('报表模板').selectOption({ label: '亚马逊美国站每日明细' });
   await page.getByLabel('对照期开始日期').fill('2026-11-16');
@@ -256,7 +267,7 @@ try {
   ], 'previous sales must stay on the corresponding calendar day after a missing date');
   assert.equal(trendData.missing, '—');
   assert.equal(trendData.zero, '$0.00');
-  assert.equal((await saved()).length, 4, 'daily dashboard was not saved');
+  assert.equal((await saved()).length, 5, 'daily dashboard was not saved');
 
   await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
   await page.getByLabel('报表模板').selectOption({ label: '亚马逊美国站每日库存' });
@@ -265,7 +276,7 @@ try {
   await page.getByRole('button', { name: /保存.*(?:看板|报表)|生成看板/ }).click();
   await page.getByRole('heading', { name: /^亚马逊美国站每日库存/ }).waitFor();
   const allBoards = await saved();
-  assert.equal(allBoards.length, 5, 'inventory dashboard was not saved');
+  assert.equal(allBoards.length, 6, 'inventory dashboard was not saved');
   const stockBoard = allBoards.find(item => item.template === 'amazon-us-inventory-v1');
   assert.ok(stockBoard, 'inventory dashboard was not found');
   assert.equal(await page.getByRole('button', { name: /关联「(?:重命名核对|亚马逊美国站广告活动周报)/ }).count(), 0,
