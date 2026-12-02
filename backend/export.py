@@ -16,7 +16,7 @@ import csv
 import io
 from fractions import Fraction
 
-from .models import Report
+from .models import Report, round_money_cents
 from .reports import ReportTemplate, template_for
 
 # Excel, LibreOffice and Sheets all treat a leading one of these as a formula.
@@ -42,13 +42,9 @@ def _decimal(cents) -> str:
     average order value) is fractional, so both shapes are accepted.
     """
 
-    if isinstance(cents, Fraction):
-        cents = float(cents)
-    if isinstance(cents, int):
-        sign = "-" if cents < 0 else ""
-        magnitude = abs(cents)
-        return f"{sign}{magnitude // 100}.{magnitude % 100:02d}"
-    return f"{cents / 100:.2f}"
+    sign = "-" if cents < 0 else ""
+    magnitude = abs(round_money_cents(cents))
+    return f"{sign}{magnitude // 100}.{magnitude % 100:02d}"
 
 
 def _ratio(value: Fraction | None) -> str:
@@ -142,7 +138,7 @@ def comparison_csv(report: Report, rows: list[dict], template: ReportTemplate | 
     return buffer.getvalue()
 
 
-def joined_csv(join: dict, left_name: str, right_name: str) -> str:
+def joined_csv(join: dict, left: dict, right: dict) -> str:
     """Export the joined daily detail for every entity, in day order.
 
     A day observed on only one side keeps an empty cell for the other side
@@ -151,10 +147,18 @@ def joined_csv(join: dict, left_name: str, right_name: str) -> str:
 
     left_label = join["left_label"]["label"]
     right_label = join["right_label"]["label"]
+    left_period, right_period = left["periods"]["current"], right["periods"]["current"]
+    sources = [
+        safe_text(left["name"]), safe_text(right["name"]),
+        left_period["start"], left_period["end"], safe_text(left_period["filename"]),
+        right_period["start"], right_period["end"], safe_text(right_period["filename"]),
+    ]
     buffer, writer = _writer()
     writer.writerow([
         "实体", "站点", "日期", left_label, right_label,
         "左看板", "右看板",
+        "左看板本期开始", "左看板本期结束", "左看板本期文件",
+        "右看板本期开始", "右看板本期结束", "右看板本期文件",
     ])
     for entity in join["entities"]:
         for point in join["pairs"][entity]:
@@ -164,7 +168,6 @@ def joined_csv(join: dict, left_name: str, right_name: str) -> str:
                 point["day"],
                 _cell(join["left_label"].get("kind", "count"), point["left"]),
                 _cell(join["right_label"].get("kind", "count"), point["right"]),
-                safe_text(left_name),
-                safe_text(right_name),
+                *sources,
             ])
     return buffer.getvalue()

@@ -6,7 +6,7 @@ import type { EChartsType } from 'echarts/core'
 import type { EChartsOption } from 'echarts'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { MetricKind, MetricSpec, Product, Trend } from './api'
-import { metricText, productName, signedText } from './format'
+import { changeText, metricText, productName, signedText } from './format'
 
 use([BarChart, LineChart, PieChart, AriaComponent, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
 
@@ -109,13 +109,15 @@ export function ChangeChart({ rows: provided, metric, spec, entityLabel, onProdu
 }
 
 /** Multi-period trend: one metric across consecutive stored periods. */
-export function MultiPeriodChart({ trend, spec }: { trend: Trend; spec?: MetricSpec }) {
+export function MultiPeriodChart({ trend, spec, baseline }: {
+  trend: Trend
+  spec?: MetricSpec
+  baseline: Trend['baseline']
+}) {
   const option = useMemo<EChartsOption>(() => {
     const labels = trend.periods.map(point => point.start.slice(5).replace('-', '/'))
     const format = (value: unknown) =>
       metricText(spec, typeof value === 'number' && Number.isFinite(value) ? value : null)
-    const percent = (value: number | null) =>
-      value === null ? '—' : (value > 0 ? '+' : '') + (value * 100).toFixed(2) + '%'
     return {
       tooltip: {
         ...tooltip,
@@ -127,7 +129,9 @@ export function MultiPeriodChart({ trend, spec }: { trend: Trend; spec?: MetricS
           return [
             point.start + ' 至 ' + point.end,
             (spec?.label ?? trend.metric) + '：' + format(point.value),
-            '环比：' + percent(point.change.relative),
+            baseline === 'first'
+              ? '对比最早一期：' + changeText(spec, point.baseline_change)
+              : '环比：' + changeText(spec, point.change),
             '来源：' + point.filename,
           ].join('\n')
         },
@@ -153,7 +157,7 @@ export function MultiPeriodChart({ trend, spec }: { trend: Trend; spec?: MetricS
         data: trend.periods.map(point => point.value),
       }],
     }
-  }, [trend, spec])
+  }, [trend, spec, baseline])
 
   return <Chart option={option} label="多期趋势折线图" onProduct={() => undefined} />
 }
@@ -162,7 +166,7 @@ export function CompositionChart({ rows, other, total: reportedTotal, metric, sp
   /** Current-period value summed over the entities outside the top rows. */
   other?: number
   /** Current-period value summed over every entity. */
-  total?: number
+  total?: number | null
   metric: string
   spec?: MetricSpec
   onProduct: ChartProps['onProduct']
@@ -221,13 +225,13 @@ export function CompareChart({ rows: provided, metric, spec, entityLabel, onProd
   const option = useMemo<EChartsOption>(() => {
     const rows = [...provided].sort((a, b) => (b.current[key] ?? 0) - (a.current[key] ?? 0)).slice(0, 8)
     const makeData = (period: 'current' | 'previous') =>
-      rows.map(p => ({ name: productName(p), value: p[period][key] ?? 0, entity: p.entity }))
+      rows.map(p => ({ name: productName(p), value: p[period][key] ?? null, entity: p.entity }))
     return {
       color: [lightGreen, green],
       grid: { ...grid, bottom: 28 },
       legend: { bottom: 1 },
       tooltip: { ...tooltip, trigger: 'axis', triggerOn: 'mousemove',
-        valueFormatter: (value) => metricText(spec, Number(value)) },
+        valueFormatter: metricValueFormatter(spec) },
       xAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: axisLabel(spec?.kind) } },
       yAxis: categoryAxis(rows),
       series: [

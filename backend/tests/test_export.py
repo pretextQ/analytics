@@ -46,8 +46,7 @@ class ExportTests(TestCase):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIn("text/csv", response.headers["content-type"])
         rows = read_csv(response)
-        self.assertEqual(len(rows), len(board["analysis"]["summary"]["change_top"]) + 0
-                         if False else 8, "one row per entity across both periods")
+        self.assertEqual(len(rows), 8, "one row per entity across both periods")
         first = rows[0]
         self.assertEqual(first["子 ASIN编号"], "B0DEMO1003")
         # Amounts are plain decimals in the dashboard's own cents.
@@ -114,6 +113,26 @@ class ExportTests(TestCase):
         self.assertEqual(first["日期"], "2026-11-23")
         self.assertEqual(first["销售额"], "194.37")
         self.assertEqual(first["可售库存"], "820")
+        self.assertEqual(first["左看板本期开始"], "2026-11-23")
+        self.assertEqual(first["左看板本期结束"], "2026-11-29")
+        self.assertEqual(first["左看板本期文件"], "amazon-daily-current.csv")
+        self.assertEqual(first["右看板本期开始"], "2026-11-23")
+        self.assertEqual(first["右看板本期结束"], "2026-11-29")
+        self.assertEqual(first["右看板本期文件"], "amazon-inventory-current.csv")
+
+    def test_average_order_rounds_half_a_cent_like_the_dashboard(self):
+        header = "Date,SKU,Net Sales,Units,Orders\n"
+        preview = self.client.post("/api/preview", data={**DATES, "template": "storefront-sku-daily-v1"}, files={
+            "file_current": ("c.csv", header + "2026-11-23,SKU-1,2.01,2,2\n", "text/csv"),
+            "file_previous": ("p.csv", header + "2026-11-16,SKU-1,2.00,2,2\n", "text/csv"),
+        })
+        self.assertEqual(preview.status_code, 200, preview.text)
+        board = self.client.post("/api/dashboards", json={"preview_id": preview.json()["preview_id"]})
+        self.assertEqual(board.status_code, 201, board.text)
+        response = self.client.post(f"/api/dashboards/{board.json()['id']}/export", json={})
+        self.assertEqual(response.status_code, 200, response.text)
+        row = read_csv(response)[0]
+        self.assertEqual((row["对照期客单价"], row["本期客单价"], row["客单价变化"]), ("1.00", "1.01", "0.01"))
 
     def test_export_rejects_missing_dashboards_and_bad_filters(self):
         board = self.save_demo("amazon-us-daily-v1", "错误")

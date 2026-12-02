@@ -186,19 +186,24 @@ try {
   await page.getByRole('searchbox').fill('');
   await waitForRows(8);
 
-  // Store both periods in the report library, then rebuild the comparison
-  // from the library instead of uploading the files again.
+  // Store the prior period, then import only the new CSV and reuse the
+  // earlier batch without re-uploading its file.
   await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
   await page.getByRole('button', { name: '使用示例数据' }).click();
   await page.getByText('字段已识别').first().waitFor();
   await page.getByText('存入报表库（可选）').click();
-  await page.getByRole('button', { name: '存入本期报表' }).click();
-  await page.getByRole('button', { name: '本期已存入' }).waitFor();
   await page.getByRole('button', { name: '存入对照期报表' }).click();
   await page.getByRole('button', { name: '对照期已存入' }).waitFor();
-  await page.getByRole('navigation').getByRole('link', { name: '报表库', exact: true }).click();
+  await page.getByRole('button', { name: '返回导入' }).click();
+  await page.getByRole('button', { name: '单期入库', exact: true }).click();
+  await page.getByLabel('单期开始日期').fill('2026-11-23');
+  await page.getByLabel('单期结束日期').fill('2026-11-29');
+  await page.getByLabel('单期 CSV').setInputFiles(join(root, 'samples', 'amazon-us-current.csv'));
+  await page.getByRole('button', { name: '导入并存入报表库' }).click();
+  await page.getByRole('link', { name: '前往报表库' }).click();
   await page.getByRole('heading', { name: '用两份报表生成看板' }).waitFor();
-  await page.getByLabel('本期报表').selectOption({ index: 1 });
+  assert.match(await page.getByLabel('本期报表').locator('option:checked').innerText(), /2026-11-23/,
+    'the single imported batch should be selected as the current period');
   await page.getByLabel('对照期报表').selectOption({ index: 1 });
   await page.getByLabel('看板名称').fill('报表库复用');
   await page.getByRole('button', { name: '生成看板' }).click();
@@ -215,7 +220,8 @@ try {
   await endPeriod.selectOption(newestWeek);
   await page.getByRole('button', { name: '近 4 期' }).click();
   await page.getByRole('button', { name: '查看趋势' }).click();
-  await page.locator('[data-chart-label="多期趋势折线图"]').locator('canvas').first().waitFor();
+  const multiPeriodSelector = '[data-chart-label="多期趋势折线图"]';
+  await page.locator(multiPeriodSelector).locator('canvas').first().waitFor();
   const summary = await page.locator('.trend-summary').innerText();
   assert.match(summary, /2 个周期/, 'both stored weeks must appear in the trend');
   assert.match(summary, /\$5,399\.16/, 'the newest period is the current sample total');
@@ -223,6 +229,20 @@ try {
   assert.ok(await page.getByText(/只有 2 个连续周期/).isVisible(),
     'a short series must explain why it stopped');
   assert.equal(await page.locator('.trend-summary ~ .table-wrap tbody tr').count(), 2);
+  let baselineRequests = 0;
+  const countTrendRequest = (request) => {
+    if (request.url().endsWith('/api/batches/trend')) baselineRequests += 1;
+  };
+  page.on('request', countTrendRequest);
+  await page.getByLabel('对比基期').selectOption('first');
+  assert.ok(echartsModule, 'ECharts module was not loaded');
+  await page.waitForFunction(async ({ selector, moduleUrl }) => {
+    const chart = (await import(moduleUrl)).getInstanceByDom(document.querySelector(selector));
+    const formatter = chart?.getOption().tooltip[0].formatter;
+    return formatter?.([{ dataIndex: 1 }]).includes('对比最早一期：−$1,051.93');
+  }, { selector: multiPeriodSelector, moduleUrl: echartsModule });
+  assert.equal(baselineRequests, 0, 'switching the chart baseline should reuse the loaded trend');
+  page.off('request', countTrendRequest);
 
   await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
   await page.getByLabel('报表模板').selectOption({ label: '亚马逊美国站广告活动周报' });
@@ -235,8 +255,11 @@ try {
   await page.getByRole('heading', { name: /广告活动 明细/ }).waitFor();
   assert.equal((await saved()).length, 3, 'ads dashboard was not saved');
   await page.getByRole('link', { name: '数据探索' }).click();
-  await page.getByRole('button', { name: '点击量' }).click();
-  await page.waitForResponse((response) => response.url().endsWith('/config') && response.ok());
+  await Promise.all([
+    page.waitForResponse((response) => response.url().endsWith('/config') && response.ok()
+      && response.request().postDataJSON()?.explore_metric === 'clicks'),
+    page.getByRole('button', { name: '点击量' }).click(),
+  ]);
   await page.getByRole('navigation').getByRole('link', { name: '分析看板', exact: true }).click();
   await page.getByRole('heading', { name: /^亚马逊美国站广告活动周报/ }).waitFor();
 
@@ -324,6 +347,14 @@ try {
   await page.locator('[data-chart-label^="B0DEMO1002的"][data-chart-label$="联动折线图"]').waitFor();
   assert.equal(await page.getByRole('rowheader', { name: 'B0DEMO1001', exact: true }).count(), 0);
   assert.equal(await page.getByRole('rowheader', { name: 'B0DEMO1002', exact: true }).count(), 7);
+  const [linkedDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: '导出联动明细 CSV', exact: true }).click(),
+  ]);
+  const linkedCsv = (await readFile(await linkedDownload.path(), 'utf8')).trim().split(/\r?\n/);
+  assert.equal(linkedCsv.length, 22, 'linked export should include all 21 rows across the three entities');
+  assert.match(linkedCsv[0], /左看板本期开始,左看板本期结束,左看板本期文件,右看板本期开始,右看板本期结束,右看板本期文件/);
+  assert.match(linkedCsv[1], /2026-11-23,2026-11-29,amazon-inventory-current\.csv,2026-11-23,2026-11-29,amazon-daily-current\.csv/);
 
   const salesBoard = allBoards.find(item => item.template === 'amazon-us-daily-v1');
   assert.ok(salesBoard);
@@ -375,6 +406,32 @@ try {
   await page.getByRole('link', { name: '返回看板' }).click();
   await page.getByRole('heading', { name: stockBoard.name, exact: true }).waitFor();
 
+  await page.getByRole('navigation').getByRole('link', { name: '导入 CSV', exact: true }).click();
+  await page.getByLabel('报表模板').selectOption({ label: '独立站 SKU 销售日报' });
+  await page.getByRole('button', { name: '使用示例数据' }).click();
+  await page.getByText(/storefront-current\.csv/).first().waitFor();
+  await page.getByRole('button', { name: /保存.*(?:看板|报表)|生成看板/ }).click();
+  await page.getByRole('heading', { name: /^独立站 SKU 销售日报/ }).waitFor();
+  await page.getByText('$29.15', { exact: true }).first().waitFor();
+  const storefront = (await saved()).find(item => item.template === 'storefront-sku-daily-v1');
+  assert.ok(storefront, 'storefront dashboard was not saved');
+  await page.getByRole('link', { name: '数据探索' }).click();
+  await Promise.all([
+    page.waitForResponse((response) => response.url().endsWith('/config') && response.ok()
+      && response.request().postDataJSON()?.explore_chart === 'pie'),
+    page.getByRole('button', { name: '饼图' }).click(),
+  ]);
+  await page.getByRole('button', { name: '饼图', pressed: true }).waitFor();
+  await page.getByRole('button', { name: '客单价', exact: true }).click();
+  const assertAverageChart = async () => {
+    await page.getByRole('heading', { name: '两期客单价对比', exact: true }).waitFor();
+    await page.getByRole('button', { name: '条形图', pressed: true }).waitFor();
+    await page.getByRole('button', { name: '客单价', pressed: true }).waitFor();
+    assert.ok(await page.getByRole('button', { name: '饼图' }).isDisabled(),
+      'average order value cannot be shown as a share of a total');
+  };
+  await assertAverageChart();
+
   const usBoard = boards[0].id;
   await page.evaluate((id) => { window.location.hash = '#/dashboard/' + id }, usBoard);
   await page.getByRole('heading', { name: '重命名核对', exact: true }).waitFor();
@@ -402,8 +459,13 @@ try {
   assert.ok(adsBoard, 'ads dashboard did not survive restart');
   const adsConfig = (await (await fetch(`${api}/dashboards/${adsBoard.id}`)).json()).config;
   assert.equal(adsConfig.explore_metric, 'clicks');
+  await page.goto(`${base}/#/explore/${storefront.id}`);
+  await assertAverageChart();
+  const storefrontConfig = (await (await fetch(`${api}/dashboards/${storefront.id}`)).json()).config;
+  assert.equal(storefrontConfig.explore_metric, 'average_order');
+  assert.equal(storefrontConfig.explore_chart, 'bar');
   assert.deepEqual(crashes, []);
-  console.log('Chromium confirmed upload errors, previews, save, product detail, exploration and recovery after restart.');
+  console.log('Chromium confirmed upload, single-period reuse, detail, links, exploration and recovery after restart.');
 } finally {
   await browser?.close();
   await stop(vite);

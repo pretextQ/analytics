@@ -27,9 +27,14 @@ jobs:
         run: python checks/lint.py
       - name: Check API, analysis and DuckDB persistence
         run: python -m unittest discover -s backend/tests -v
+      - name: Check trend numbers against raw CSV
+        run: python checks/verify_trend.py
       - name: Install frontend dependencies
         working-directory: frontend
         run: npm ci --no-audit --no-fund
+      - name: Audit frontend dependencies
+        working-directory: frontend
+        run: npm audit --audit-level=high
       - name: Type-check the frontend
         working-directory: frontend
         run: npm run typecheck

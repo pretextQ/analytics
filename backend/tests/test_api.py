@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -544,6 +545,95 @@ class ReportApiTests(TestCase):
         conversions = {item["key"]: item for item in amazon["metrics"]}
         self.assertEqual((conversions["conversion"]["kind"], conversions["conversion"]["ratio"]),
                          ("ratio", True))
+
+    def test_average_explore_persists_without_an_additive_composition(self):
+        board = self.save_demo("storefront-sku-daily-v1", "客单价探索")
+        endpoint = f"/api/dashboards/{board['id']}"
+        updated = self.client.patch(endpoint + "/config", json={
+            "explore_metric": "average_order", "explore_chart": "pie",
+        })
+        self.assertEqual(updated.status_code, 200, updated.text)
+        config = updated.json()["config"]
+        self.assertEqual(config["explore_metric"], "average_order")
+        self.assertEqual(config["explore_chart"], "bar")
+        self.assertNotIn("average_order", config["composition_metrics"])
+        with TestClient(create_app(DashboardStore(self.database))) as restarted:
+            self.assertEqual(restarted.get(endpoint).json()["config"], config)
+            summary = restarted.post(endpoint + "/summary", json={"metric": "average_order"})
+            self.assertEqual(summary.status_code, 200, summary.text)
+            self.assertEqual(summary.json()["composition"], {"top": [], "other": 0, "total": None})
+            self.assertTrue(summary.json()["change_top"])
+
+    def test_saved_dashboard_warns_about_an_old_sales_basis_mismatch(self):
+        import duckdb
+
+        board = self.save_demo("storefront-sku-daily-v1", "旧口径看板")
+        fields = board["fields"]
+        for period, header in (("current", "Gross Sales"), ("previous", "Net Sales")):
+            next(field for field in fields[period] if field["key"] == "sales_cents")["header"] = header
+        with duckdb.connect(str(self.database)) as connection:
+            connection.execute("UPDATE dashboards SET fields = ? WHERE id = ?", [json.dumps(fields), board["id"]])
+        reopened = self.client.get(f"/api/dashboards/{board['id']}")
+        self.assertEqual(reopened.status_code, 200, reopened.text)
+        self.assertTrue(any("毛销售额" in warning and "净销售额" in warning for warning in reopened.json()["warnings"]))
+
+    def test_summary_can_compare_a_share_when_some_values_are_missing(self):
+        board = self.save_demo("amazon-us-sales-traffic-v1", "转化率探索")
+        summary = self.client.post(f"/api/dashboards/{board['id']}/summary", json={"metric": "conversion"})
+        self.assertEqual(summary.status_code, 200, summary.text)
+        body = summary.json()
+        self.assertIsNone(body["composition"]["total"])
+        self.assertGreater(body["decline_count"], 0)
+        self.assertTrue(all(item["changes"]["conversion"]["absolute"] < 0 for item in body["declines"]))
+
+    def test_entity_lookup_is_exact_even_with_many_similar_skus(self):
+        header = "Date,SKU,Title,Net Sales,Units,Orders\n"
+        current = header + "2026-11-23,SKU-1,Exact title,1,1,1\n" + "".join(
+            f"2026-11-23,SKU-1-{i},Similar title,90,3,2\n" for i in range(201)
+        )
+        previous = header + "2026-11-16,SKU-1,Old title,2,1,1\n"
+        preview = self.preview(current, previous, template="storefront-sku-daily-v1")
+        self.assertEqual(preview.status_code, 200, preview.text)
+        saved = self.client.post("/api/dashboards", json={"preview_id": preview.json()["preview_id"]})
+        self.assertEqual(saved.status_code, 201, saved.text)
+        endpoint = f"/api/dashboards/{saved.json()['id']}"
+        page = self.client.post(endpoint + "/entities", json={"search": "SKU-1", "limit": 200})
+        self.assertEqual(page.status_code, 200, page.text)
+        self.assertNotIn("SKU-1", {item["entity"] for item in page.json()["items"]})
+        found = self.client.get(endpoint + "/entity", params={"entity": "SKU-1"})
+        self.assertEqual(found.status_code, 200, found.text)
+        self.assertEqual(found.json()["title"], "Exact title")
+        self.assertEqual(found.json()["previous"]["sales_cents"], 200)
+        self.assertEqual(self.client.get(endpoint + "/entity", params={"entity": "SKU-"}).status_code, 404)
+
+    def test_link_refuses_different_entity_identifiers(self):
+        amazon = self.save_demo("amazon-us-daily-v1", "ASIN 报表")
+        storefront = self.save_demo("storefront-sku-daily-v1", "SKU 报表")
+        self.assertEqual(amazon["entity_key"], "asin")
+        self.assertEqual(storefront["entity_key"], "sku")
+        endpoint = f"/api/dashboards/{amazon['id']}"
+        link = self.client.post(endpoint + "/links", json={"dashboard_id": storefront["id"]})
+        self.assertEqual(link.status_code, 422, link.text)
+        self.assertIn("不同的实体编号", link.json()["detail"]["message"])
+        joined = endpoint + f"/joined/{storefront['id']}"
+        self.assertEqual(self.client.get(joined).status_code, 422)
+        self.assertEqual(self.client.get(joined + "/export").status_code, 422)
+
+    def test_daily_title_uses_latest_nonempty_value_before_and_after_save(self):
+        header = "Date,(Child) ASIN,Title,Sessions - Total,Units Ordered,Ordered Product Sales\n"
+        current = header + (
+            "2026-11-29,B0TEST0001,,5,2,3.00\n"
+            "2026-11-28,B0TEST0001,Latest title,4,1,2.00\n"
+            "2026-11-23,B0TEST0001,Old title,2,1,1.00\n"
+        )
+        previous = header + "2026-11-16,B0TEST0001,Previous title,1,1,1.00\n"
+        preview = self.preview(current, previous, template="amazon-us-daily-v1")
+        self.assertEqual(preview.status_code, 200, preview.text)
+        body = preview.json()
+        self.assertEqual(body["analysis"]["summary"]["composition"]["top"][0]["title"], "Latest title")
+        saved = self.client.post("/api/dashboards", json={"preview_id": body["preview_id"]})
+        self.assertEqual(saved.status_code, 201, saved.text)
+        self.assertEqual(saved.json()["analysis"], body["analysis"])
 
     def test_derived_average_exports_in_its_own_unit(self):
         """The CSV writes an average as money, and a share as a percentage."""

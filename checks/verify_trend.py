@@ -21,6 +21,7 @@ from backend.main import create_app
 from backend.storage import DashboardStore
 
 TEMPLATE = "amazon-us-sales-traffic-v1"
+DAILY_TEMPLATE = "amazon-us-daily-v1"
 HEADER = "(Child) ASIN,Title,Sessions - Total,Units Ordered,Ordered Product Sales\n"
 ASINS = [(f"B0TRND{i:04d}", f"测试商品{i}") for i in range(1, 9)]
 START = date(2026, 8, 3)
@@ -60,20 +61,29 @@ def naive_totals(text):
     return totals
 
 
-def store(client, index, days=7):
+def store(client, index, days=7, *, template=TEMPLATE):
     start = START + timedelta(days=7 * index)
     end = start + timedelta(days=days - 1)
+    previous = start - timedelta(days=days)
     # The preview requires equal-length, non-overlapping periods, so the
     # comparison period mirrors the current one.
     data = {
-        "template": TEMPLATE,
+        "template": template,
         "current_start": start.isoformat(), "current_end": end.isoformat(),
-        "previous_start": (start - timedelta(days=days)).isoformat(),
+        "previous_start": previous.isoformat(),
         "previous_end": (start - timedelta(days=1)).isoformat(),
     }
+
+    def upload(week, day):
+        contents = week_csv(week)
+        if template == DAILY_TEMPLATE:
+            header, *rows = contents.splitlines(keepends=True)
+            contents = "Date," + header + "".join(f"{day},{row}" for row in rows)
+        return (f"week-{week + 1}.csv", contents.encode(), "text/csv")
+
     files = {
-        "file_current": (f"week-{index + 1}.csv", week_csv(index).encode(), "text/csv"),
-        "file_previous": (f"week-{index}.csv", week_csv(max(index - 1, 0)).encode(), "text/csv"),
+        "file_current": upload(index, start),
+        "file_previous": upload(max(index - 1, 0), previous),
     }
     preview = client.post("/api/preview", data=data, files=files)
     assert preview.status_code == 200, preview.text
@@ -194,14 +204,15 @@ def main():
         check("记录请求数", short["requested"] == 12)
 
         print("12. 其他模板不混入")
-        other = short_client.post("/api/preview/demo?template=amazon-us-inventory-v1").json()
-        other_id = short_client.post("/api/batches", json={
-            "preview_id": other["preview_id"], "period": "current",
-        }).json()["id"]
+        # The daily report abuts the first weekly batch and shares its site,
+        # currency, period length and sales metric. Only the template differs.
+        other_id = store(short_client, -1, template=DAILY_TEMPLATE)
         mixed = short_client.post("/api/batches/trend", json={
             "end_batch": short_ids[-1], "periods": 12, "metric": "sales_cents",
         }).json()
-        check("库存批次未混入", other_id not in [p["batch_id"] for p in mixed["periods"]])
+        mixed_ids = [point["batch_id"] for point in mixed["periods"]]
+        check("相邻的每日明细未混入周报趋势", mixed_ids == short_ids, str(mixed_ids))
+        check("其他模板不填补周报周期", other_id not in mixed_ids and mixed["summary"]["count"] == 6)
 
     print()
     if FAILED:

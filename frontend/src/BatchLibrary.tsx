@@ -5,22 +5,15 @@ import { MultiPeriodChart } from './Charts'
 import { ErrorNotice } from './ImportFlow'
 import { changeText, changeTone, metricText, periodText } from './format'
 
-/** Metric list for one template, fetched once and cached for the trend picker. */
-const metricCache = new Map<string, MetricSpec[]>()
 let templatePromise: Promise<TemplateInfo[]> | undefined
 
-async function trendMetrics(template: string): Promise<MetricSpec[]> {
-  const cached = metricCache.get(template)
-  if (cached) return cached
-  templatePromise ??= api.templates().then(value => value.templates)
-  const found = (await templatePromise).find(item => item.key === template)
-  const metrics = found ? [...found.metrics] : []
-  metricCache.set(template, metrics)
-  return metrics
+function loadTemplates() {
+  templatePromise ??= api.templates().then(value => value.templates).catch(problem => {
+    templatePromise = undefined
+    throw problem
+  })
+  return templatePromise
 }
-
-/** Fallback used until the metric list for the template has loaded. */
-const primaryTrendMetric = (template: string) => metricCache.get(template)?.[0]?.key ?? ''
 
 /** Group stored batches by template so only comparable periods are offered together. */
 function groupByTemplate(batches: Batch[]) {
@@ -73,10 +66,13 @@ function BatchPicker({ label, value, options, onChange, exclude }: {
   </label>
 }
 
-export function BatchLibrary({ onOpen }: { onOpen: (report: Dashboard) => void }) {
+export function BatchLibrary({ initialCurrentId, onOpen }: {
+  initialCurrentId?: string
+  onOpen: (report: Dashboard) => void
+}) {
   const [batches, setBatches] = useState<Batch[]>()
   const [error, setError] = useState<Error>()
-  const [current, setCurrent] = useState('')
+  const [current, setCurrent] = useState(initialCurrentId ?? '')
   const [previous, setPrevious] = useState('')
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
@@ -96,8 +92,8 @@ export function BatchLibrary({ onOpen }: { onOpen: (report: Dashboard) => void }
   const [templateOrder, setTemplateOrder] = useState<string[]>([])
   useEffect(() => {
     let active = true
-    api.templates().then(value => {
-      if (active) setTemplateOrder(value.templates.map(item => item.key))
+    loadTemplates().then(templates => {
+      if (active) setTemplateOrder(templates.map(item => item.key))
     }).catch(() => {})
     return () => { active = false }
   }, [])
@@ -129,7 +125,8 @@ export function BatchLibrary({ onOpen }: { onOpen: (report: Dashboard) => void }
       : batches.length === 0
         ? <section className="card empty-state">
           <h2>报表库还是空的</h2>
-          <p>在「导入 CSV」预览报表后，可以把当期报表存入报表库，供以后对比复用。</p>
+          <p>导入单期 CSV，或从两期报表预览中保存其中任一期。</p>
+          <a className="button primary" href="#/import">导入 CSV</a>
         </section>
         : <>
           <section className="card">
@@ -178,38 +175,44 @@ export function BatchLibrary({ onOpen }: { onOpen: (report: Dashboard) => void }
 export function TrendPanel({ batches }: { batches: Batch[] }) {
   const [end, setEnd] = useState('')
   const [periods, setPeriods] = useState<4 | 12>(4)
-  const [metric, setMetric] = useState('')
-  const [baseline, setBaseline] = useState<'previous' | 'first'>('previous')
-  const [metrics, setMetrics] = useState<MetricSpec[]>([])
-  const [trend, setTrend] = useState<Trend>()
-  const [error, setError] = useState<Error>()
+  const [selectedMetric, setSelectedMetric] = useState('')
+  const [baseline, setBaseline] = useState<Trend['baseline']>('previous')
+  const [catalog, setCatalog] = useState<{ template: string; metrics?: MetricSpec[]; error?: Error }>()
+  const [catalogRetry, setCatalogRetry] = useState(0)
+  const [result, setResult] = useState<{ key: string; trend?: Trend; error?: Error }>()
   const [busy, setBusy] = useState(false)
   const endId = useId()
   const metricId = useId()
   const baselineId = useId()
 
-  const chosen = batches.find(batch => batch.id === end)
+  const template = batches.find(batch => batch.id === end)?.template
+  const options = catalog?.template === template ? catalog : undefined
+  const metrics = options?.metrics ?? []
+  const metric = metrics.some(item => item.key === selectedMetric) ? selectedMetric : (metrics[0]?.key ?? '')
+  const key = JSON.stringify([end, periods, metric])
+  const trend = result?.key === key ? result.trend : undefined
+  const error = result?.key === key ? result.error : undefined
 
   useEffect(() => {
-    if (!chosen) { setMetrics([]); return }
+    if (!template) return
     let active = true
-    void trendMetrics(chosen.template).then(list => {
-      if (!active) return
-      setMetrics(list)
-      setMetric(current => list.some(item => item.key === current) ? current : (list[0]?.key ?? ''))
+    loadTemplates().then(templates => {
+      if (active) setCatalog({ template, metrics: templates.find(item => item.key === template)?.metrics ?? [] })
+    }).catch(problem => {
+      if (active) setCatalog({ template, error: problem instanceof Error ? problem : new Error('无法读取指标。') })
     })
     return () => { active = false }
-  }, [chosen])
+  }, [template, catalogRetry])
 
   async function load() {
     if (!end || !metric) return
     setBusy(true)
-    setError(undefined)
+    setResult(undefined)
     try {
-      setTrend(await api.trend(end, periods, metric, baseline))
+      const trend = await api.trend(end, periods, metric, baseline)
+      setResult({ key, trend })
     } catch (problem) {
-      setTrend(undefined)
-      setError(problem instanceof Error ? problem : new Error('无法读取多期趋势。'))
+      setResult({ key, error: problem instanceof Error ? problem : new Error('无法读取多期趋势。') })
     } finally {
       setBusy(false)
     }
@@ -224,10 +227,7 @@ export function TrendPanel({ batches }: { batches: Batch[] }) {
     <p>选一个周期作为结束点，向前取 4 期或 12 期连续报表；对周报就是 4 周或 12 周。遇到缺期或周期长度变化时会在该处截断，并说明截断原因。</p>
     <div className="batch-grid">
       <label htmlFor={endId}>结束周期
-        <select id={endId} value={end} onChange={event => {
-          setEnd(event.target.value)
-          setTrend(undefined)
-        }}>
+        <select id={endId} value={end} onChange={event => setEnd(event.target.value)}>
           <option value="">请选择报表</option>
           {batches.map(batch => <option key={batch.id} value={batch.id}>
             {batch.template_name} · {batch.start} 至 {batch.end}
@@ -235,8 +235,8 @@ export function TrendPanel({ batches }: { batches: Batch[] }) {
         </select>
       </label>
       <label htmlFor={metricId}>指标
-        <select id={metricId} value={metric} disabled={!chosen}
-          onChange={event => setMetric(event.target.value)}>
+        <select id={metricId} value={metric} disabled={metrics.length === 0}
+          onChange={event => setSelectedMetric(event.target.value)}>
           {metrics.map(item => <option key={item.key} value={item.key}>{item.label}</option>)}
         </select>
       </label>
@@ -258,6 +258,13 @@ export function TrendPanel({ batches }: { batches: Batch[] }) {
           onClick={() => void load()}>{busy ? '正在读取…' : '查看趋势'}</button>
       </div>
     </div>
+    {options?.error && <>
+      <ErrorNotice error={options.error} />
+      <div className="title-actions"><button className="button" onClick={() => {
+        setCatalog(undefined)
+        setCatalogRetry(value => value + 1)
+      }}>重新读取指标</button></div>
+    </>}
     {error && <ErrorNotice error={error} />}
     {trend && <>
       {trend.notes.map(note => <p className="hint" key={note}>{note}</p>)}
@@ -267,21 +274,22 @@ export function TrendPanel({ batches }: { batches: Batch[] }) {
         <span>最低 {metricText(spec, trend.summary.min)}</span>
         <span>最高 {metricText(spec, trend.summary.max)}</span>
       </div>
-      <MultiPeriodChart trend={trend} spec={spec} />
+      <MultiPeriodChart trend={trend} spec={spec} baseline={baseline} />
       <div className="table-wrap">
         <table>
           <thead><tr>
             <th scope="col">周期</th>
             <th scope="col" className="number">{spec?.label ?? trend.metric}</th>
-            <th scope="col" className="number">环比</th>
-            <th scope="col" className="number">对比最早一期</th>
+            <th scope="col" className={'number' + (baseline === 'previous' ? ' trend-baseline' : '')}>环比</th>
+            <th scope="col" className={'number' + (baseline === 'first' ? ' trend-baseline' : '')}>对比最早一期</th>
             <th scope="col">来源文件</th>
           </tr></thead>
           <tbody>{trend.periods.map(point => <tr key={point.batch_id}>
             <th scope="row">{point.start} 至 {point.end}</th>
             <td className="number">{metricText(spec, point.value)}</td>
-            <td className={'number ' + changeTone(point.change)}>{changeText(spec, point.change)}</td>
-            <td className={'number ' + changeTone(point.baseline_change)}>
+            <td className={'number ' + changeTone(point.change) + (baseline === 'previous' ? ' trend-baseline' : '')}>
+              {changeText(spec, point.change)}</td>
+            <td className={'number ' + changeTone(point.baseline_change) + (baseline === 'first' ? ' trend-baseline' : '')}>
               {changeText(spec, point.baseline_change)}</td>
             <td>{point.filename}</td>
           </tr>)}</tbody>
@@ -319,10 +327,10 @@ export function SaveBatchAction({ preview, onSaved }: {
     <p>保存后可在这里复用：下次只上传新的一期，对照期直接从报表库选取。</p>
     {error && <ErrorNotice error={error} />}
     <div className="title-actions">
-      <button className="button" disabled={busy || done.includes('current')} onClick={() => void store('current')}>
+      <button type="button" className="button" disabled={busy || done.includes('current')} onClick={() => void store('current')}>
         {done.includes('current') ? '本期已存入' : '存入本期报表'}
       </button>
-      <button className="button" disabled={busy || done.includes('previous')} onClick={() => void store('previous')}>
+      <button type="button" className="button" disabled={busy || done.includes('previous')} onClick={() => void store('previous')}>
         {done.includes('previous') ? '对照期已存入' : '存入对照期报表'}
       </button>
     </div>

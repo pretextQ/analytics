@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections import OrderedDict
 from datetime import date
+from functools import lru_cache
 from threading import Lock
 from time import monotonic
 from typing import Annotated, Literal
@@ -22,7 +23,7 @@ from .models import Period, Report
 from .reports import (
     MAX_FILE_BYTES, TEMPLATES, DemoUnavailableError, PeriodInput, ReportTemplate,
     ReportValidationError, UnknownTemplateError, comparison_warnings, demo_report, issue,
-    parse_report, template_for,
+    parse_batch, parse_report, sales_basis, template_for, validate_comparison_fields,
 )
 from .export import comparison_csv, joined_csv
 from .storage import DashboardStore
@@ -142,19 +143,17 @@ def _error(status: int, message: str) -> HTTPException:
     return HTTPException(status, detail={"message": message})
 
 
-def _period_dates(current_start: str, current_end: str, previous_start: str, previous_end: str) -> tuple[date, date, date, date]:
+def _period_dates(*periods: tuple[str, str, str]) -> tuple[date, ...]:
     errors, dates = [], []
-    for period, field, value in (
-        ("current", "开始日期", current_start), ("current", "结束日期", current_end),
-        ("previous", "开始日期", previous_start), ("previous", "结束日期", previous_end),
-    ):
-        try:
-            parsed = date.fromisoformat(value)
-            if parsed.isoformat() != value:
-                raise ValueError(value)
-            dates.append(parsed)
-        except ValueError:
-            errors.append(issue(period, "请填写 YYYY-MM-DD 格式的有效日期。", field=field))
+    for period, start, end in periods:
+        for field, value in (("开始日期", start), ("结束日期", end)):
+            try:
+                parsed = date.fromisoformat(value)
+                if parsed.isoformat() != value:
+                    raise ValueError(value)
+                dates.append(parsed)
+            except ValueError:
+                errors.append(issue(period, "请填写 YYYY-MM-DD 格式的有效日期。", field=field))
     if errors:
         raise ReportValidationError(errors)
     return tuple(dates)
@@ -164,6 +163,17 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
     app = FastAPI(title="览数", version="0.1.0")
     storage = store if store is not None else DashboardStore()
     previews = PreviewCache()
+
+    @lru_cache(maxsize=1)
+    def detail_data(dashboard_id: str) -> tuple[Report, ReportTemplate, list[dict]]:
+        # Saved report data is immutable. Keep the current dashboard's rows
+        # ready for repeated search, summary and paging requests.
+        record = storage.report_record(dashboard_id)
+        if record is None:
+            raise _error(404, "找不到所选看板。")
+        _, report = record
+        template = template_for(report.template)
+        return report, template, entity_rows(report, template)
 
     def show_preview(report: Report, template: ReportTemplate) -> dict:
         return {
@@ -195,6 +205,9 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
         labels = {
             "file_current": ("current", "CSV 文件"),
             "file_previous": ("previous", "CSV 文件"),
+            "file": ("current", "CSV 文件"),
+            "start": ("current", "开始日期"),
+            "end": ("current", "结束日期"),
             "current_start": ("current", "开始日期"),
             "current_end": ("current", "结束日期"),
             "previous_start": ("previous", "开始日期"),
@@ -236,7 +249,9 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
         currency: Annotated[str | None, Form()] = None,
     ) -> dict:
         chosen = template_for(template.strip().lower())
-        now_start, now_end, before_start, before_end = _period_dates(current_start, current_end, previous_start, previous_end)
+        now_start, now_end, before_start, before_end = _period_dates(
+            ("current", current_start, current_end), ("previous", previous_start, previous_end),
+        )
         report = parse_report(
             PeriodInput(now_start, now_end, file_current.filename or "", file_current.file.read(MAX_FILE_BYTES + 1)),
             PeriodInput(before_start, before_end, file_previous.filename or "", file_previous.file.read(MAX_FILE_BYTES + 1)),
@@ -294,7 +309,26 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
         if report is None:
             raise _error(404, "预览已过期，请重新导入或载入模拟数据。")
         batch_id = storage.save_batch(report, payload.period)
-        return storage.batch(batch_id) | {"id": batch_id}
+        return storage.batch(batch_id)
+
+    @app.post("/api/batches/import", status_code=201)
+    def import_batch(
+        file: Annotated[UploadFile, File()],
+        start: Annotated[str, Form()],
+        end: Annotated[str, Form()],
+        template: Annotated[str, Form()] = next(iter(TEMPLATES)),
+    ) -> dict:
+        chosen = template_for(template.strip().lower())
+        first_day, last_day = _period_dates(("current", start, end))
+        period, fields = parse_batch(
+            PeriodInput(first_day, last_day, file.filename or "", file.file.read(MAX_FILE_BYTES + 1)),
+            template=chosen,
+        )
+        batch_id = storage.save_period(
+            period, template=chosen.key, site=chosen.site, currency=chosen.currency,
+            is_demo=False, fields=fields,
+        )
+        return get_batch(batch_id)
 
     @app.post("/api/batches/trend")
     def batch_trend(query: TrendQuery) -> dict:
@@ -328,6 +362,9 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
             if found is None:
                 raise _error(404, "找不到所选报表批次。")
             loaded.append(found)
+        bases = {sales_basis(template, meta["fields"]) for meta, _ in loaded} - {None}
+        if len(bases) > 1:
+            raise _error(422, "所选趋势包含净销售额和毛销售额，请使用同一口径的报表。")
         series = trend_series(loaded, template, metric, query.baseline)
         series.update({
             "template": template.key,
@@ -353,6 +390,7 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
         if problems:
             raise _error(422, "两张报表无法对比：" + "；".join(problems) + "。")
         template = template_for(current["template"])
+        validate_comparison_fields(template, current["fields"], previous["fields"])
         report = Report(
             template.key, current["site"], current["currency"],
             current["is_demo"] or previous["is_demo"],
@@ -383,24 +421,13 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
     def dashboard_summary_for(dashboard_id: str, query: EntityQuery | None = None) -> dict:
         """Chart and attribution rows for one metric, without the entity list."""
 
-        saved = storage.get(dashboard_id)
-        if saved is None:
-            raise _error(404, "找不到所选看板。")
-        template = template_for(saved["template"])
-        report = storage.report(dashboard_id)
+        _, template, rows = detail_data(dashboard_id)
         query = query or EntityQuery()
         metric = query.metric or primary_metric(template)
         if metric not in template.metric_keys and metric not in {spec.key for spec in template.ratios}:
             raise _error(422, "请选择该模板支持的指标。")
-        rows = entity_rows(report, template)
-        summary = analysis_summary(rows, _declines(rows, primary_metric(template)), metric)
-        summary["entities"] = len(rows)
+        summary = analysis_summary(rows, _declines(rows, metric), metric, additive=metric in template.metric_keys)
         summary["metric"] = metric
-        summary["decline_count"] = len(_declines(rows, metric))
-        summary["decline_loss"] = sum(
-            abs((row["changes"].get(metric) or {}).get("absolute") or 0)
-            for row in _declines(rows, metric)
-        )
         return summary
 
     def _csv_response(body: str, filename: str) -> Response:
@@ -422,11 +449,11 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
     def export_entities(dashboard_id: str, query: EntityQuery | None = None) -> Response:
         """Export the filtered comparison, covering every page of the filter."""
 
-        saved = storage.get(dashboard_id)
-        if saved is None:
+        record = storage.report_record(dashboard_id)
+        if record is None:
             raise _error(404, "找不到所选看板。")
+        saved, report = record
         template = template_for(saved["template"])
-        report = storage.report(dashboard_id)
         query = query or EntityQuery()
         try:
             result = query_entities(
@@ -458,27 +485,35 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
         )
         join["left_label"] = self_labels(left_template, left_template.linkable_metric)
         join["right_label"] = self_labels(right_template, right_template.linkable_metric)
-        body = joined_csv(join, left["name"], right["name"])
+        body = joined_csv(join, left, right)
         return _csv_response(body, f"{left['name']}-{right['name']}-联动.csv")
 
     @app.post("/api/dashboards/{dashboard_id}/entities")
     def list_entities(dashboard_id: str, query: EntityQuery | None = None) -> dict:
         """Page the entity detail list without loading every row into the browser."""
 
-        saved = storage.get(dashboard_id)
-        if saved is None:
-            raise _error(404, "找不到所选看板。")
-        template = template_for(saved["template"])
+        report, template, products = detail_data(dashboard_id)
         query = query or EntityQuery()
         try:
             return query_entities(
-                storage.report(dashboard_id), template,
+                report, template,
                 search=query.search, presence=query.presence, sort=query.sort,
                 direction=query.direction, metric=query.metric,
-                offset=query.offset, limit=query.limit,
+                offset=query.offset, limit=query.limit, products=products,
             )
         except ValueError as error:
             raise _error(422, f"无法读取明细：{error}。") from None
+
+    @app.get("/api/dashboards/{dashboard_id}/entity")
+    def get_entity(dashboard_id: str, entity: str) -> dict:
+        record = storage.report_record(dashboard_id, entity=entity)
+        if record is None:
+            raise _error(404, "找不到所选看板。")
+        _, report = record
+        products = entity_rows(report)
+        if not products:
+            raise _error(404, "找不到该实体。")
+        return products[0]
 
     @app.post("/api/dashboards", status_code=201)
     def save_dashboard(payload: SavePayload) -> dict:
@@ -500,21 +535,10 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
         return dashboard
 
     def _check_metric(values: dict, template: ReportTemplate) -> dict:
-        """Accept any metric the template can chart.
-
-        Derived metrics are chartable too, except a share: the pie chart would
-        compare shares of different wholes. An average (money or units per unit)
-        charts fine, so it stays available.
-        """
+        """Accept raw metrics and per-unit averages in Explore."""
 
         metric = values.get("explore_metric")
-        if metric is None:
-            return values
-        ratios = {spec.key: spec for spec in template.ratios}
-        allowed = metric in template.metric_keys or (
-            metric in ratios and not ratios[metric].is_ratio
-        )
-        if not allowed:
+        if metric is not None and metric not in default_config(template)["explore_metrics"]:
             raise ReportValidationError([issue("both", "请选择该模板支持的探索指标。", field="探索指标")])
         return values
 
@@ -552,6 +576,11 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
                     422,
                     f"两张看板的{label}不一致（{left[key]} 与 {right[key]}），无法按日期关联。",
                 )
+        if left["entity"]["key"] != right["entity"]["key"]:
+            raise _error(
+                422,
+                f"两张看板使用不同的实体编号（{left['entity']['label']} 与 {right['entity']['label']}），无法关联。",
+            )
 
     @app.post("/api/dashboards/{dashboard_id}/links", status_code=201)
     def create_link(dashboard_id: str, payload: LinkPayload) -> dict:

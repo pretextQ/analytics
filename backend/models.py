@@ -13,6 +13,16 @@ def inline_label(label: str) -> str:
     return f"{label} " if label and label[-1].isascii() and label[-1].isalnum() else label
 
 
+def round_money_cents(cents: int | float | Fraction) -> int:
+    """Round fractional cents to whole cents, with ties away from zero."""
+
+    if isinstance(cents, int):
+        return cents
+    amount = Fraction(str(cents)) if isinstance(cents, float) else cents
+    magnitude = int(abs(amount) + Fraction(1, 2))
+    return -magnitude if amount < 0 else magnitude
+
+
 @dataclass(frozen=True)
 class MetricSpec:
     """A metric imported directly from a source file."""

@@ -252,7 +252,7 @@ AMAZON_ADS_PRODUCT = ReportTemplate(
     entity=EntitySpec("asin", "子 ASIN", r"[A-Z0-9]{10}"),
     title_field="",
     parent_field="",
-    marketplace_field="",
+    marketplace_field="site",
     currency_field="currency",
     date_field="date",
     link_metric="spend_cents",
@@ -271,6 +271,7 @@ AMAZON_ADS_PRODUCT = ReportTemplate(
             "7 Day Total Units (#)", "Units", "广告订单件数", "7天总件数",
         )),
         Field("ad_group", "广告组", False, ("Ad Group Name", "Ad group", "广告组", "广告组名称")),
+        Field("site", "站点", False, ("Marketplace", "Marketplace ID", "站点", "商城")),
         Field("currency", "币种", False, ("Currency", "币种", "货币")),
     ),
     metrics=(
@@ -330,14 +331,18 @@ AMAZON_INVENTORY = ReportTemplate(
     aggregation="last",
 )
 
-# A deliberately non-Amazon template: a different marketplace, currency,
-# entity and grain. It exists so the multi-source grouping is exercised by the
-# test suite instead of being claimed only in prose.
+# Storefront exports can name either sales basis explicitly. Generic aliases
+# remain accepted for sources and saved mappings that omit the distinction.
+STOREFRONT_SALES_BASES = {
+    "net": ("Net Sales", "净销售额"),
+    "gross": ("Gross Sales", "毛销售额"),
+}
+
 STOREFRONT_SKU_DAILY = ReportTemplate(
     key="storefront-sku-daily-v1",
     name="独立站 SKU 销售日报",
     category="独立站与自营渠道",
-    description="按 SKU 与日期汇总自营店铺的成交金额与销量，币种随报表。",
+    description="按 SKU 与日期汇总自营店铺的成交金额与销量。",
     rules_version="storefront-v1",
     demo=("storefront-current.csv", "storefront-previous.csv"),
     site="US",
@@ -352,7 +357,9 @@ STOREFRONT_SKU_DAILY = ReportTemplate(
     fields=(
         Field("sku", "SKU", True, ("SKU", "Variant SKU", "商家编码", "商品编码")),
         Field("date", "日期", True, ("Date", "Day", "日期")),
-        Field("sales_cents", "成交金额", True, ("Net Sales", "Gross Sales", "成交金额", "销售额")),
+        Field("sales_cents", "成交金额", True, (
+            *STOREFRONT_SALES_BASES["net"], *STOREFRONT_SALES_BASES["gross"], "成交金额", "销售额",
+        )),
         Field("units", "销量", True, ("Units", "Quantity", "销量", "件数")),
         Field("orders", "订单数", True, ("Orders", "Order Count", "订单数", "订单量")),
         Field("title", "商品名称", False, ("Title", "Product Title", "商品名称", "标题")),
@@ -425,6 +432,34 @@ def issue(period: str, message: str, *, row: int | None = None, field: str | Non
 def _header_key(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", value).replace("–", "-").replace("—", "-")
     return " ".join(normalized.casefold().split())
+
+
+def sales_basis(template: ReportTemplate, fields: list[dict]) -> str | None:
+    """Read an explicitly named storefront sales basis from a field mapping."""
+
+    if template.key != STOREFRONT_SKU_DAILY.key:
+        return None
+    header = next((field.get("header") for field in fields if field.get("key") == "sales_cents"), None)
+    if not isinstance(header, str):
+        return None
+    normalized = _header_key(header)
+    return next((
+        basis for basis, aliases in STOREFRONT_SALES_BASES.items()
+        if any(normalized == _header_key(alias) for alias in aliases)
+    ), None)
+
+
+def validate_comparison_fields(
+    template: ReportTemplate, current_fields: list[dict], previous_fields: list[dict],
+) -> None:
+    current = sales_basis(template, current_fields)
+    previous = sales_basis(template, previous_fields)
+    if current is not None and previous is not None and current != previous:
+        labels = {"net": "净销售额", "gross": "毛销售额"}
+        raise ReportValidationError([issue(
+            "both", f"本期使用{labels[current]}，对照期使用{labels[previous]}，请使用同一口径的成交金额。",
+            field="成交金额",
+        )])
 
 
 def _decode(contents: bytes) -> str:
@@ -506,7 +541,11 @@ def _map_fields(headers: list[str], template: ReportTemplate, period: str) -> tu
         aliases = {_header_key(value) for value in field.aliases}
         matches = [index for index, name in enumerate(header_keys) if name in aliases]
         if len(matches) > 1:
-            errors.append(issue(period, f"找到多个候选列（{'、'.join(headers[i] for i in matches)}），请保留其中一列。", field=field.label))
+            candidates = "、".join(headers[i] for i in matches)
+            advice = "请保留所选销售额口径的一列。" if (
+                template.key == STOREFRONT_SKU_DAILY.key and field.key == "sales_cents"
+            ) else "请保留其中一列。"
+            errors.append(issue(period, f"找到多个候选列（{candidates}），{advice}", field=field.label))
         elif matches:
             mapped[field.key] = matches[0]
         elif field.required:
@@ -758,6 +797,33 @@ def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) ->
     return Period(source.start, source.end, filename, rows), confirm_fields
 
 
+def _input_errors(
+    template: ReportTemplate, site: str | None, currency: str | None, **sources: PeriodInput,
+) -> list[dict]:
+    _check_template(template)
+    errors = []
+    if site not in (None, template.site) or currency not in (None, template.currency):
+        errors.append(issue(
+            "both", f"此模板只接受 {template.site} 站、{template.currency} 币种的报表。",
+            field="站点与币种",
+        ))
+    for key, source in sources.items():
+        if source.start > source.end:
+            errors.append(issue(key, "结束日期须为开始日期当天或之后。", field="日期范围"))
+    return errors
+
+
+def parse_batch(
+    source: PeriodInput, *, template: ReportTemplate, site: str | None = None, currency: str | None = None,
+) -> tuple[Period, list[dict]]:
+    """Validate and normalize one period for reuse in the report library."""
+
+    errors = _input_errors(template, site, currency, current=source)
+    if errors:
+        raise ReportValidationError(errors)
+    return _parse_period(source, template, "current")
+
+
 def parse_report(
     current_input: PeriodInput,
     previous_input: PeriodInput,
@@ -767,18 +833,8 @@ def parse_report(
     is_demo: bool = False,
     template: ReportTemplate = AMAZON_US,
 ) -> Report:
-    _check_template(template)
-    site = template.site if site is None else site
-    currency = template.currency if currency is None else currency
-    errors = []
-    if site != template.site or currency != template.currency:
-        errors.append(issue(
-            "both", f"此模板只接受 {template.site} 站、{template.currency} 币种的报表。",
-            field="站点与币种",
-        ))
-    for key, period_input in (("current", current_input), ("previous", previous_input)):
-        if period_input.start > period_input.end:
-            errors.append(issue(key, "结束日期须为开始日期当天或之后。", field="日期范围"))
+    sources = {"current": current_input, "previous": previous_input}
+    errors = _input_errors(template, site, currency, **sources)
     if not errors:
         if (current_input.end - current_input.start) != (previous_input.end - previous_input.start):
             errors.append(issue("both", "两期长度必须相同，开始和结束日期均计入周期。", field="日期范围"))
@@ -788,7 +844,7 @@ def parse_report(
         raise ReportValidationError(errors)
 
     periods, fields = {}, {}
-    for key, period_input in (("current", current_input), ("previous", previous_input)):
+    for key, period_input in sources.items():
         try:
             periods[key], fields[key] = _parse_period(period_input, template, key)
         except ReportValidationError as error:
@@ -796,9 +852,10 @@ def parse_report(
     if errors:
         raise ReportValidationError(errors)
 
+    validate_comparison_fields(template, fields["current"], fields["previous"])
     current, previous = periods["current"], periods["previous"]
     return Report(
-        template.key, site, currency, is_demo, current, previous, fields,
+        template.key, template.site, template.currency, is_demo, current, previous, fields,
         comparison_warnings(current, previous, template),
     )
 
@@ -810,6 +867,8 @@ def comparison_warnings(current: Period, previous: Period, template: ReportTempl
     warnings as parsing the same files, so both paths call this function.
     """
 
+    from .analysis import _aggregate
+
     entity_label = inline_label(template.entity.label)
     current_keys = {row.entity for row in current.rows}
     previous_keys = {row.entity for row in previous.rows}
@@ -819,13 +878,18 @@ def comparison_warnings(current: Period, previous: Period, template: ReportTempl
             f"仅本期出现 {len(current_keys - previous_keys)} 个{entity_label}，"
             f"仅上期出现 {len(previous_keys - current_keys)} 个{entity_label}。缺少的一期在加总时按 0 处理。"
         )
-    for label, period in (("本期", current), ("上期", previous)):
-        for spec in template.ratios:
-            blank = sum(spec.compute(row.metrics) is None for row in period.rows)
-            if blank:
-                warnings.append(
-                    f"{label}有 {blank} 个{entity_label}的{spec.label}因分母为 0 而显示为无值。"
-                )
+    if template.ratios:
+        for label, period in (("本期", current), ("上期", previous)):
+            rows_by_entity: dict[str, list[ProductRow]] = {}
+            for row in period.rows:
+                rows_by_entity.setdefault(row.entity, []).append(row)
+            aggregates = [_aggregate(rows, template).metrics for rows in rows_by_entity.values()]
+            for spec in template.ratios:
+                blank = sum(not metrics.get(spec.denominator, 0) for metrics in aggregates)
+                if blank:
+                    warnings.append(
+                        f"{label}有 {blank} 个{entity_label}的{spec.label}因分母为 0 而显示为无值。"
+                    )
     return warnings
 
 

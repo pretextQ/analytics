@@ -24,7 +24,7 @@ export type AnalysisSummary = {
   decline_loss: number
   declines: Product[]
   change_top: Product[]
-  composition: { top: Product[]; other: number; total: number }
+  composition: { top: Product[]; other: number; total: number | null }
 }
 export type ChartConfig = { explore_metric: string; explore_chart: 'bar' | 'pie' }
 export type DashboardConfig = ChartConfig & {
@@ -32,6 +32,7 @@ export type DashboardConfig = ChartConfig & {
   metric_labels: Record<string, string>
   metric_definitions: Record<string, string>
   explore_metrics: string[]
+  composition_metrics: string[]
 }
 export type DashboardSummary = {
   id: string
@@ -42,6 +43,7 @@ export type DashboardSummary = {
   currency: string
   is_demo: boolean
   linkable: boolean
+  entity_key?: string | null
   periods: Record<PeriodKey, Period>
 }
 type Report = Omit<DashboardSummary, 'id' | 'created_at' | 'linkable'> & {
@@ -263,6 +265,9 @@ export const api = {
   entities: (id: string, query: EntityQuery) => request<EntityPage>(
     '/dashboards/' + encodeURIComponent(id) + '/entities', json('POST', query),
   ),
+  entity: (id: string, entity: string) => request<Product>(
+    '/dashboards/' + encodeURIComponent(id) + '/entity?' + new URLSearchParams({ entity }),
+  ),
   exportComparison: (id: string, query: EntityQuery) => download(
     '/dashboards/' + encodeURIComponent(id) + '/export', json('POST', query),
   ),
@@ -270,6 +275,7 @@ export const api = {
     '/dashboards/' + encodeURIComponent(id) + '/joined/' + encodeURIComponent(other) + '/export',
   ),
   batches: () => request<{ batches: Batch[] }>('/batches'),
+  importBatch: (body: FormData) => request<Batch>('/batches/import', { method: 'POST', body }),
   saveBatch: (previewId: string, period: PeriodKey) => request<Batch>('/batches', json('POST', {
     preview_id: previewId, period,
   })),

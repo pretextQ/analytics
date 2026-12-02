@@ -4,10 +4,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+import duckdb
 from fastapi.testclient import TestClient
 
 from backend.main import create_app
-from backend.storage import DashboardStore
+from backend.storage import DashboardStore, _legacy_fingerprint
+
+
+WEEKLY_TEMPLATE = "amazon-us-sales-traffic-v1"
+STOREFRONT_TEMPLATE = "storefront-sku-daily-v1"
+SAMPLES = Path(__file__).resolve().parents[2] / "samples"
 
 
 class BatchTests(TestCase):
@@ -18,7 +24,7 @@ class BatchTests(TestCase):
         self.client = TestClient(create_app(DashboardStore(self.database)))
         self.addCleanup(self.client.close)
 
-    def preview(self, template: str = "amazon-us-sales-traffic-v1") -> dict:
+    def preview(self, template: str = WEEKLY_TEMPLATE) -> dict:
         return self.client.post(f"/api/preview/demo?template={template}").json()
 
     def store(self, preview: dict, period: str = "current") -> str:
@@ -27,6 +33,82 @@ class BatchTests(TestCase):
         })
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()["id"]
+
+    def import_period(
+        self, contents: bytes, start: str, end: str, *, template: str = WEEKLY_TEMPLATE, filename: str = "upload.csv",
+    ) -> dict:
+        response = self.client.post("/api/batches/import", data={
+            "start": start, "end": end, "template": template,
+        }, files={"file": (filename, contents, "text/csv")})
+        self.assertEqual(response.status_code, 201, response.text)
+        return response.json()
+
+    def test_single_period_upload_reuses_a_library_batch(self):
+        previous = self.import_period(
+            (SAMPLES / "amazon-us-previous.csv").read_bytes(), "2026-11-16", "2026-11-22",
+        )
+        contents = (SAMPLES / "amazon-us-current.csv").read_bytes()
+        current = self.import_period(contents, "2026-11-23", "2026-11-29", filename="this-week.csv")
+        duplicate = self.import_period(contents, "2026-11-23", "2026-11-29", filename="new-export.csv")
+        self.assertEqual(duplicate["id"], current["id"])
+        self.assertEqual(current["filename"], "this-week.csv")
+        self.assertNotIn("period", current)
+        self.assertFalse(current["is_demo"])
+        self.assertEqual(self.client.get("/api/dashboards").json()["dashboards"], [])
+        self.assertEqual(len(self.client.get("/api/batches").json()["batches"]), 2)
+
+        response = self.client.post("/api/dashboards/from-batches", json={
+            "current_batch": current["id"], "previous_batch": previous["id"],
+        })
+        self.assertEqual(response.status_code, 201, response.text)
+        totals = response.json()["analysis"]["totals"]
+        self.assertEqual((totals["current"]["sales_cents"], totals["previous"]["sales_cents"]), (539916, 645109))
+
+    def test_legacy_batch_fingerprint_reuses_only_identical_rows(self):
+        header = "(Child) ASIN,Title,(Parent) ASIN,Sessions,Units Ordered,Ordered Product Sales\n"
+        old_csv = (header + "B0TEST0001,One|TWO,THREE,10,1,15.00\n").encode()
+        other_csv = (header + "B0TEST0001,One,TWO|THREE,10,1,15.00\n").encode()
+        dates = ("2026-11-23", "2026-11-29")
+        old = self.import_period(old_csv, *dates)
+        storage = DashboardStore(self.database)
+        old_period = storage.batch(old["id"])["period"]
+        old_key = _legacy_fingerprint(old_period, WEEKLY_TEMPLATE, "US", "USD")
+        with duckdb.connect(str(self.database)) as connection:
+            connection.execute("UPDATE batches SET fingerprint = ? WHERE id = ?", [old_key, old["id"]])
+
+        matching = self.import_period(old_csv, *dates)
+        self.assertEqual(matching["id"], old["id"])
+        other = self.import_period(other_csv, *dates)
+        self.assertNotEqual(other["id"], old["id"])
+        other_period = storage.batch(other["id"])["period"]
+        self.assertEqual(_legacy_fingerprint(other_period, WEEKLY_TEMPLATE, "US", "USD"), old_key)
+        self.assertEqual((other_period.rows[0].title, other_period.rows[0].parent_asin), ("One", "TWO|THREE"))
+        self.assertEqual(len(self.client.get("/api/batches").json()["batches"]), 2)
+
+    def test_saved_storefront_reports_keep_distinct_sales_bases(self):
+        def upload_basis(header: str, day: str) -> dict:
+            source = f"SKU,Date,{header},Units,Orders\nSKU-1,{day},80,2,2\n".encode()
+            return self.import_period(source, day, day, template=STOREFRONT_TEMPLATE)
+
+        current = upload_basis("Net Sales", "2026-11-24")
+        previous = upload_basis("Gross Sales", "2026-11-23")
+        response = self.client.post("/api/dashboards/from-batches", json={
+            "current_batch": current["id"], "previous_batch": previous["id"],
+        })
+        self.assertEqual(response.status_code, 422, response.text)
+        error, = response.json()["detail"]["errors"]
+        self.assertIn("本期使用净销售额，对照期使用毛销售额", error["message"])
+
+        trend = self.client.post("/api/batches/trend", json={"end_batch": current["id"]})
+        self.assertEqual(trend.status_code, 422, trend.text)
+        self.assertIn("净销售额和毛销售额", trend.json()["detail"]["message"])
+
+        corrected_basis = upload_basis("Gross Sales", "2026-11-24")
+        self.assertNotEqual(corrected_basis["id"], current["id"])
+        matching = self.client.post("/api/dashboards/from-batches", json={
+            "current_batch": corrected_basis["id"], "previous_batch": previous["id"],
+        })
+        self.assertEqual(matching.status_code, 201, matching.text)
 
     def test_one_batch_can_back_two_dashboards(self):
         preview = self.preview()

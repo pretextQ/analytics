@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from 'react'
 import type { DragEvent, FormEvent } from 'react'
 import { ApiError, api } from './api'
-import type { Dashboard, DatePeriod, PeriodKey, Preview, TemplateInfo } from './api'
+import type { Batch, Dashboard, DatePeriod, PeriodKey, Preview, TemplateInfo } from './api'
 import { groupTemplates } from './api'
 import { SaveBatchAction } from './BatchLibrary'
 import { metricText, periodText } from './format'
@@ -9,9 +9,10 @@ import { metricText, periodText } from './format'
 type Entry = DatePeriod & { file: File | null }
 const periodLabels = { previous: '对照期', current: '本期' }
 const periods: PeriodKey[] = ['previous', 'current']
+const emptyEntry: Entry = { start: '', end: '', file: null }
 const initialEntries = {
-  previous: { start: '', end: '', file: null },
-  current: { start: '', end: '', file: null },
+  previous: emptyEntry,
+  current: emptyEntry,
 }
 
 export function ErrorNotice({ error }: { error: Error }) {
@@ -27,14 +28,13 @@ export function ErrorNotice({ error }: { error: Error }) {
   </section>
 }
 
-function FileEntry({ period, entry, onChange, disabled }: {
-  period: PeriodKey
+function FileEntry({ label, entry, onChange, disabled }: {
+  label: string
   entry: Entry
   onChange: (entry: Entry) => void
   disabled: boolean
 }) {
   const fileId = useId()
-  const label = periodLabels[period]
   const [dragging, setDragging] = useState(false)
 
   function drop(event: DragEvent) {
@@ -82,9 +82,12 @@ function FieldConfirmation({ preview, period }: { preview: Preview; period: Peri
 }
 
 export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) {
+  const [mode, setMode] = useState<'comparison' | 'single'>('comparison')
   const [templates, setTemplates] = useState<TemplateInfo[]>([])
   const [template, setTemplate] = useState('')
   const [entries, setEntries] = useState<Record<PeriodKey, Entry>>(initialEntries)
+  const [singleEntry, setSingleEntry] = useState(emptyEntry)
+  const [savedBatch, setSavedBatch] = useState<Batch>()
   const [preview, setPreview] = useState<Preview>()
   const [name, setName] = useState('')
   const [busy, setBusy] = useState(false)
@@ -103,6 +106,7 @@ export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) 
   }, [])
 
   const active = templates.find(item => item.key === template)
+  const single = mode === 'single'
 
   function show(value: Preview) {
     setPreview(value)
@@ -144,13 +148,46 @@ export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) 
     void perform(async () => show(await api.preview(body)))
   }
 
+  function importSingle(event: FormEvent) {
+    event.preventDefault()
+    if (!singleEntry.file) {
+      setError(new Error('请选择单期 CSV。'))
+      return
+    }
+    const body = new FormData()
+    body.append('file', singleEntry.file)
+    body.append('start', singleEntry.start)
+    body.append('end', singleEntry.end)
+    body.append('template', template)
+    void perform(async () => {
+      setSavedBatch(await api.importBatch(body))
+      setSingleEntry(emptyEntry)
+    })
+  }
+
   return <>
     <header className="page-title">
       <div><h1>{preview ? '确认报表' : '导入 CSV'}</h1>
-        <p>{preview ? '核对两期日期、来源文件和字段后保存看板。' : '上传同一站点、两个等长且不重叠周期的报表。'}</p>
+        <p>{preview ? '核对两期日期、来源文件和字段后保存看板。'
+          : single ? '将一个周期的报表存入报表库，供后续对比和趋势分析。'
+            : '上传同一站点、两个等长且不重叠周期的报表。'}</p>
       </div>
       {preview?.is_demo && <span className="chip demo">示例数据</span>}
     </header>
+
+    <div className="segmented import-mode" role="group" aria-label="导入方式">
+      <button type="button" disabled={busy} aria-pressed={!single} onClick={() => {
+        if (!single) return
+        reset()
+        setSavedBatch(undefined)
+        setMode('comparison')
+      }}>两期对比</button>
+      <button type="button" disabled={busy} aria-pressed={single} onClick={() => {
+        if (single) return
+        reset()
+        setMode('single')
+      }}>单期入库</button>
+    </div>
 
     <section className="card template-card">
       <div><h2>分析模板</h2>
@@ -159,7 +196,7 @@ export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) 
           ? '按' + (active.metrics[0]?.label ?? '指标') + '等 ' + active.metrics.length + ' 项指标分析'
           : '选择要导入的报表模板')}</p></div>
       <label className="template-picker" htmlFor={templateId}>报表模板
-        <select id={templateId} value={template} disabled={busy || Boolean(preview)}
+        <select id={templateId} value={template} disabled={busy || Boolean(preview) || Boolean(savedBatch)}
           onChange={event => setTemplate(event.target.value)}>
           {groupTemplates(templates).map(group => <optgroup label={group.category} key={group.category}>
             {group.items.map(item => <option value={item.key} key={item.key}>{item.name}</option>)}
@@ -168,13 +205,33 @@ export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) 
       </label>
     </section>
 
-    <form className="card" onSubmit={checkFiles} aria-busy={busy}>
+    {single && (savedBatch ? <section className="card">
+      <h2>单期报表已存入</h2>
+      <p>{periodText(savedBatch)} · {savedBatch.row_count} 行</p>
+      <p className="file-name">{savedBatch.filename}</p>
+      <div className="form-actions">
+        <button type="button" className="button" onClick={() => setSavedBatch(undefined)}>继续导入单期</button>
+        <a className="button primary" href={'#/library/' + encodeURIComponent(savedBatch.id)}>前往报表库</a>
+      </div>
+    </section> : <form className="card" onSubmit={importSingle} aria-busy={busy}>
+      <h2>单期报表</h2>
+      <div className="file-grid single-file-grid">
+        <FileEntry label="单期" entry={singleEntry} onChange={setSingleEntry} disabled={busy} />
+      </div>
+      {error && <ErrorNotice error={error} />}
+      <div className="form-actions">
+        <button type="submit" className="button primary" disabled={busy || !template}>导入并存入报表库</button>
+        {busy && <span role="status" className="busy-caption">正在处理…</span>}
+      </div>
+    </form>)}
+
+    {!single && <form className="card" onSubmit={checkFiles} aria-busy={busy}>
       <h2>两期报表</h2>
       <p>{preview ? '已识别必需列与指标。' : '分别上传对照期和本期的 CSV。两份报表应使用同一站点和币种。'}</p>
       <div className="file-grid">
         {periods.map(period => preview
           ? <FieldConfirmation key={period} preview={preview} period={period} />
-          : <FileEntry key={period} period={period} entry={entries[period]} disabled={busy}
+          : <FileEntry key={period} label={periodLabels[period]} entry={entries[period]} disabled={busy}
             onChange={entry => setEntries(previous => ({ ...previous, [period]: entry }))} />)}
       </div>
       {error && <ErrorNotice error={error} />}
@@ -218,12 +275,12 @@ export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) 
         </>}
         {busy && <span role="status" className="busy-caption">正在处理…</span>}
       </div>
-    </form>
+    </form>}
 
     <section className="card">
       <h2>导入检查</h2>
       <dl className="checks">
-        <div><dt>日期范围</dt><dd>两期天数相同、日期不重叠，且本期晚于对照期。</dd></div>
+        <div><dt>日期范围</dt><dd>{single ? '报表日期须落在所填周期内。' : '两期天数相同、日期不重叠，且本期晚于对照期。'}</dd></div>
         <div><dt>每行唯一</dt><dd>同一实体在一期内只出现一次，按日模板则每天一次。含重复广告组的报表会先合并再汇总。</dd></div>
         <div><dt>站点与币种</dt><dd>{active
           ? '此模板只接受 ' + active.site + ' 站、' + active.currency + ' 币种的报表，金额可带货币符号和千位分隔符。'

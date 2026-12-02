@@ -16,7 +16,7 @@ TEMPLATE = "amazon-us-daily-v1"
 START = date(2026, 9, 7)
 
 
-def week(start: date, offset: int, *, entities: int = 3, days: int = 7) -> Report:
+def week(start: date, offset: int, *, entities: int = 3, days: int = 7, zero_sessions: bool = False) -> Report:
     """A daily report whose values move with `offset` so trends are checkable."""
 
     rows = []
@@ -24,7 +24,7 @@ def week(start: date, offset: int, *, entities: int = 3, days: int = 7) -> Repor
         day = start + timedelta(days=step)
         for index in range(entities):
             rows.append(ProductRow(f"B0TREND{index:03d}", f"商品{index}", "", {
-                "sessions": 100 + index * 10 + offset,
+                "sessions": 0 if zero_sessions else 100 + index * 10 + offset,
                 "units": 5 + offset,
                 "sales_cents": 100_00 + offset * 1_00 + index * 10_00,
             }, day))
@@ -76,6 +76,27 @@ class TrendTests(TestCase):
         self.assertEqual(series["periods"][0]["batch_id"], ids[-12])
         self.assertEqual(series["periods"][-1]["batch_id"], ids[-1])
 
+    def test_explicit_end_batch_survives_a_correction_to_the_same_period(self):
+        first, original, next_week = self.weeks(3)
+        corrected = self.add_week(START + timedelta(days=7), 20)
+
+        original_series = self.trend(original)
+        self.assertEqual([point["batch_id"] for point in original_series["periods"]], [first, original])
+        corrected_series = self.trend(corrected)
+        self.assertEqual([point["batch_id"] for point in corrected_series["periods"]], [first, corrected])
+        self.assertLess(original_series["periods"][-1]["value"], corrected_series["periods"][-1]["value"])
+
+        next_series = self.trend(next_week)
+        self.assertEqual([point["batch_id"] for point in next_series["periods"]], [first, corrected, next_week])
+
+    def test_short_overlapping_batch_does_not_hide_the_adjacent_week(self):
+        ids = self.weeks(4)
+        self.add_week(START + timedelta(days=16), 9, days=1)
+
+        series = self.trend(ids[-1])
+        self.assertEqual([point["batch_id"] for point in series["periods"]], ids)
+        self.assertEqual(series["notes"], [])
+
     def test_a_gap_truncates_the_series_and_explains_why(self):
         self.add_week(START, 0)
         self.add_week(START + timedelta(days=7), 1)
@@ -121,6 +142,22 @@ class TrendTests(TestCase):
         self.assertEqual(points[1]["baseline_change"]["absolute"], step)
         self.assertEqual(points[2]["baseline_change"]["absolute"], step * 2)
         self.assertEqual(series["baseline"], "first")
+
+    def test_first_baseline_stays_undefined_when_the_earliest_ratio_is_undefined(self):
+        self.add_week(START, 0, zero_sessions=True)
+        self.add_week(START + timedelta(days=7), 1)
+        latest = self.add_week(START + timedelta(days=14), 2)
+
+        series = self.trend(latest, metric="conversion", baseline="first")
+        first, second, third = series["periods"]
+        self.assertIsNone(first["value"])
+        self.assertIsNotNone(second["value"])
+        self.assertIsNotNone(third["change"]["absolute"])
+        self.assertEqual([point["baseline_change"] for point in series["periods"]], [
+            {"absolute": None, "relative": None},
+            {"absolute": None, "relative": None},
+            {"absolute": None, "relative": None},
+        ])
 
     def test_totals_match_the_two_period_dashboard_numbers(self):
         """A trend point must equal the same period shown as a dashboard side."""
@@ -185,14 +222,15 @@ class TrendTests(TestCase):
 
     def test_batches_from_another_template_are_ignored(self):
         ids = self.weeks(3)
-        other = self.store.save_batch(
-            Report("amazon-us-sales-traffic-v1", "US", "USD", False,
-                   week(START, 9).current, week(START, 9).previous, {}, []),
+        other_period = Period(START - timedelta(days=7), START - timedelta(days=1), "other.csv", [
+            ProductRow("B0TREND000", "其他模板", "", {"sales_cents": 1000, "units": 10, "sessions": 20}),
+        ])
+        self.store.save_batch(
+            Report("amazon-us-sales-traffic-v1", "US", "USD", False, other_period, other_period, {}, []),
             "current",
         )
-        series = self.trend(other, periods=4)
-        self.assertEqual(series["summary"]["count"], 1)
-        self.assertNotIn(ids[0], [point["batch_id"] for point in series["periods"]])
+        series = self.trend(ids[-1], periods=4)
+        self.assertEqual([point["batch_id"] for point in series["periods"]], ids)
 
 
 class ConsecutiveSelectionTests(TestCase):

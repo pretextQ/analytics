@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from dataclasses import replace
 from datetime import date, timezone
 from pathlib import Path
 from threading import RLock
@@ -12,7 +13,9 @@ import duckdb
 
 from .analysis import dashboard_view
 from .models import Period, ProductRow, Report
-from .reports import TEMPLATES, template_for
+from .reports import (
+    TEMPLATES, ReportValidationError, comparison_warnings, sales_basis, template_for, validate_comparison_fields,
+)
 
 HEADER_COLUMNS = (
     "id", "name", "template", "site", "currency", "is_demo", "created_at",
@@ -109,13 +112,24 @@ PERIOD_SENTINEL = "0001-01-01"
 LEGACY_METRICS = ("sales_cents", "units", "sessions")
 
 
-def fingerprint(report_period, template: str, site: str, currency: str) -> str:
+def fingerprint(report_period: Period, template: str, site: str, currency: str, basis: str | None = None) -> str:
     """Identify a batch by what it contains, so a re-upload is recognised.
 
     Hashing the parsed rows rather than the file bytes means a re-export with
     different quoting or column order still matches, while a corrected report
     that changes any value does not.
     """
+
+    rows = [
+        (row.entity, row.day.isoformat() if row.day else None, row.title, row.parent_asin, dict(row.metrics))
+        for row in sorted(report_period.rows, key=lambda item: (item.entity, item.day or date.min))
+    ]
+    content = (template, site, currency, report_period.start.isoformat(), report_period.end.isoformat(), basis, rows)
+    return hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _legacy_fingerprint(report_period: Period, template: str, site: str, currency: str) -> str:
+    """Find batches saved before free-text fields had an unambiguous encoding."""
 
     digest = hashlib.sha256()
     digest.update(f"{template}|{site}|{currency}|{report_period.start}|{report_period.end}".encode())
@@ -140,6 +154,7 @@ def _summary(record: dict) -> dict:
     overview = {key: record[key] for key in HEADER_COLUMNS[:6]}
     template = TEMPLATES.get(record["template"])
     overview["linkable"] = bool(template and template.daily and template.linkable_metric)
+    overview["entity_key"] = template.entity.key if template else None
     overview["created_at"] = record["created_at"].replace(tzinfo=timezone.utc).isoformat()
     overview["periods"] = {
         key: {
@@ -153,7 +168,7 @@ def _summary(record: dict) -> dict:
     return overview
 
 
-STALE_CONFIG_KEYS = {"metric_definitions", "metric_labels", "explore_metrics"}
+STALE_CONFIG_KEYS = {"metric_definitions", "metric_labels", "explore_metrics", "composition_metrics"}
 
 
 def _merge_config(stored: dict, template, updates: dict | None = None) -> dict:
@@ -172,9 +187,9 @@ def _merge_config(stored: dict, template, updates: dict | None = None) -> dict:
     if keep.get("rules_version") != defaults["rules_version"]:
         keep["rules_version"] = defaults["rules_version"]
     merged = {**defaults, **keep, **(updates or {})}
-    if merged.get("explore_metric") not in template.metric_keys:
-        merged["explore_metric"] = default_config(template)["explore_metric"]
-    if merged.get("explore_chart") not in ("bar", "pie"):
+    if merged.get("explore_metric") not in defaults["explore_metrics"]:
+        merged["explore_metric"] = defaults["explore_metric"]
+    if merged.get("explore_chart") != "pie" or merged["explore_metric"] not in defaults["composition_metrics"]:
         merged["explore_chart"] = "bar"
     return merged
 
@@ -387,7 +402,19 @@ class DashboardStore:
         """
 
         chosen = report.current if period == "current" else report.previous
-        print_key = fingerprint(chosen, report.template, report.site, report.currency)
+        return self.save_period(
+            chosen, template=report.template, site=report.site, currency=report.currency,
+            is_demo=report.is_demo, fields=report.fields.get(period, []),
+        )
+
+    def save_period(
+        self, chosen: Period, *, template: str, site: str, currency: str,
+        is_demo: bool, fields: list[dict],
+    ) -> str:
+        chosen_template = template_for(template)
+        basis = sales_basis(chosen_template, fields)
+        print_key = fingerprint(chosen, template, site, currency, basis)
+        legacy_key = _legacy_fingerprint(chosen, template, site, currency)
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with duckdb.connect(str(self.path)) as connection:
@@ -397,6 +424,14 @@ class DashboardStore:
                 ).fetchone()
                 if existing is not None:
                     return existing[0]
+                legacy = connection.execute(
+                    "SELECT id FROM batches WHERE fingerprint = ?", [legacy_key],
+                ).fetchone()
+                if legacy is not None:
+                    saved = self._load_batch(connection, legacy[0])
+                    saved_basis = sales_basis(chosen_template, saved["fields"])
+                    if fingerprint(saved["period"], template, site, currency, saved_basis) == print_key:
+                        return legacy[0]
                 batch_id = uuid4().hex
                 connection.execute("BEGIN TRANSACTION")
                 connection.execute(
@@ -406,9 +441,9 @@ class DashboardStore:
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     [
-                        batch_id, report.template, report.site, report.currency,
+                        batch_id, template, site, currency,
                         chosen.start, chosen.end, chosen.filename, len(chosen.rows),
-                        print_key, report.is_demo, json.dumps(report.fields.get(period, [])),
+                        print_key, is_demo, json.dumps(fields),
                     ],
                 )
                 self._write_rows(connection, "batch", batch_id, chosen.rows)
@@ -511,7 +546,7 @@ class DashboardStore:
         header = connection.execute(
             """
             SELECT id, template, site, currency, start_date, "end_date", filename,
-                   row_count, is_demo, fields
+                   row_count, is_demo, fields, created_at AT TIME ZONE 'UTC'
             FROM batches WHERE id = ?
             """,
             [batch_id],
@@ -537,11 +572,15 @@ class DashboardStore:
                 )
             ],
         )
+        template = TEMPLATES.get(header[1])
         return {
             "id": header[0], "template": header[1], "site": header[2], "currency": header[3],
             "start": header[4].isoformat(), "end": header[5].isoformat(),
             "filename": header[6], "row_count": header[7], "is_demo": header[8],
             "fields": json.loads(header[9]), "period": period,
+            "created_at": header[10].isoformat(),
+            "template_name": template.name if template else header[1],
+            "category": template.category if template else "其他",
         }
 
     def batch_period(self, batch_id: str) -> tuple[dict, Period] | None:
@@ -599,16 +638,16 @@ class DashboardStore:
                 saved = self._load(connection, dashboard_id)
         return self._view(saved)
 
-    def report(self, dashboard_id: str) -> Report | None:
-        """Load the stored report without computing the dashboard view."""
+    def report_record(self, dashboard_id: str, *, entity: str | None = None) -> tuple[dict, Report] | None:
+        """Load report metadata and rows without computing a dashboard view."""
 
         with self._lock:
             if not self.path.exists():
                 return None
             with duckdb.connect(str(self.path)) as connection:
                 self._prepare(connection)
-                saved = self._load(connection, dashboard_id)
-        return saved[1] if saved is not None else None
+                saved = self._load(connection, dashboard_id, entity=entity)
+        return (saved[0], saved[1]) if saved is not None else None
 
     def period_rows(self, dashboard_id: str, period: str) -> list[ProductRow]:
         with self._lock:
@@ -719,7 +758,7 @@ class DashboardStore:
         return self._view(saved)
 
     @staticmethod
-    def _load(connection, dashboard_id: str) -> tuple[dict, Report, dict] | None:
+    def _load(connection, dashboard_id: str, *, entity: str | None = None) -> tuple[dict, Report, dict] | None:
         header = connection.execute(
             f"SELECT {HEADER_SQL}, fields, warnings, config FROM dashboards WHERE id = ?", [dashboard_id]
         ).fetchone()
@@ -727,22 +766,24 @@ class DashboardStore:
             return None
         meta = dict(zip(HEADER_COLUMNS, header))
         rows = {"current": {}, "previous": {}}
-        for period, entity, day, title, parent in connection.execute(
-            """
+        condition = "dashboard_id = ?" if entity is None else "dashboard_id = ? AND entity = ?"
+        parameters = [dashboard_id] if entity is None else [dashboard_id, entity]
+        for period, row_entity, day, title, parent in connection.execute(
+            f"""
             SELECT period, entity, day, title, parent
-            FROM report_entities WHERE dashboard_id = ? ORDER BY entity, day
+            FROM report_entities WHERE {condition}
             """,
-            [dashboard_id],
+            parameters,
         ).fetchall():
-            rows[period][(entity, day)] = [title, parent, {}]
-        for period, entity, day, metric, value in connection.execute(
-            """
+            rows[period][(row_entity, day)] = [title, parent, {}]
+        for period, row_entity, day, metric, value in connection.execute(
+            f"""
             SELECT period, entity, day, metric, value
-            FROM report_metrics WHERE dashboard_id = ?
+            FROM report_metrics WHERE {condition}
             """,
-            [dashboard_id],
+            parameters,
         ).fetchall():
-            rows[period][(entity, day)][2][metric] = value
+            rows[period][(row_entity, day)][2][metric] = value
         periods = {
             key: Period(
                 meta[f"{key}_start"], meta[f"{key}_end"], meta[f"{key}_filename"],
@@ -766,5 +807,12 @@ class DashboardStore:
     def _view(saved: tuple[dict, Report, dict]) -> dict:
         summary, report, config = saved
         template = template_for(report.template)
+        warnings = report.warnings
+        if template.daily and template.ratios:
+            warnings = comparison_warnings(report.current, report.previous, template)
+        try:
+            validate_comparison_fields(template, report.fields.get("current", []), report.fields.get("previous", []))
+        except ReportValidationError as error:
+            warnings = [*warnings, error.errors[0]["message"]]
         merged = _merge_config(config, template)
-        return {**summary, **dashboard_view(report, summary["name"], merged, template)}
+        return {**summary, **dashboard_view(replace(report, warnings=warnings), summary["name"], merged, template)}

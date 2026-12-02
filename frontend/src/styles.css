@@ -315,6 +315,7 @@ b, strong { font-weight: 660; }
   color: var(--color-muted-foreground);
   font-size: 12px; font-variant-numeric: tabular-nums;
 }
+.trend-baseline { background: var(--color-primary-soft); }
 .hint {
   margin-top: 6px; padding: 7px 10px;
   background: #f7f9fd; border: 1px solid var(--color-border);
@@ -330,6 +331,12 @@ b, strong { font-weight: 660; }
   display: grid; gap: 4px;
   font-size: 11.5px; font-weight: 650; color: #45536b; letter-spacing: .01em;
 }
+.batch-grid label, .template-picker {
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  max-width: 100%;
+}
+.batch-grid select, .template-picker select { min-width: 0; max-width: min(100%, 34rem); }
 .batch-grid input, .batch-grid select,
 .entity-controls input, .entity-controls select,
 .template-picker select, .name-card input, .name-field input,
@@ -347,7 +354,7 @@ b, strong { font-weight: 660; }
   outline: none; border-color: var(--color-primary);
   box-shadow: 0 0 0 3px rgba(30,64,175,.14);
 }
-.batch-grid input { min-width: 220px; }
+.batch-grid input { min-width: min(220px, 100%); }
 .entity-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; margin-top: 12px; }
 .entity-controls input { min-width: 210px; }
 .entity-controls .segmented { align-self: end; }
@@ -443,7 +450,9 @@ th.number { letter-spacing: .012em; }
 .template-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .template-card strong { display: block; margin-top: 5px; font-size: 14.5px; }
 .template-card p { font-size: 12.5px; margin-top: 3px; }
+.import-mode { justify-self: start; }
 .file-grid { margin-top: 12px; }
+.single-file-grid { grid-template-columns: minmax(0, 42rem); }
 .file-panel {
   border: 1px solid var(--color-border); border-radius: var(--radius-sm);
   margin: 0; padding: 12px; min-width: 0; color: #1c2942;

@@ -69,6 +69,24 @@ class AdsProductTemplateTests(TestCase):
             self.assertEqual(totals["impressions"], 2300)
             self.assertEqual(totals["clicks"], 23)
 
+    def test_marketplace_metadata_is_validated_when_supplied(self):
+        header = HEADER.rstrip("\n") + ",Marketplace ID\n"
+        previous = header + "2026-11-16,B0TEST0001,A,Campaign,900,9,4.50,45.00,1,US\n"
+        with TemporaryDirectory() as directory:
+            app = create_app(DashboardStore(Path(directory) / "marketplace.duckdb"))
+            with TestClient(app) as client:
+                for region, status in (("Amazon.com", 200), ("CA", 422)):
+                    with self.subTest(region=region):
+                        current = header + f"2026-11-23,B0TEST0001,A,Campaign,1000,10,5.00,50.00,1,{region}\n"
+                        response = client.post("/api/preview", data={**DATES, "template": "amazon-ads-product-v1"}, files={
+                            "file_current": ("c.csv", current.encode(), "text/csv"),
+                            "file_previous": ("p.csv", previous.encode(), "text/csv"),
+                        })
+                        self.assertEqual(response.status_code, status, response.text)
+                        if status == 422:
+                            error, = response.json()["detail"]["errors"]
+                            self.assertEqual((error["period"], error["row"], error["field"]), ("current", 2, "站点"))
+
     def test_duplicate_asin_day_is_still_rejected_without_a_rollup(self):
         """A template without a rollup column must keep rejecting duplicates."""
 

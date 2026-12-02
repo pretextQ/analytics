@@ -57,13 +57,13 @@ export function EntityTable({ dashboardId, specs, entityLabel, onProduct, versio
   /** Metric the table leads with; defaults to the template's first metric. */
   metric?: string
 }) {
-  const [page, setPage] = useState<EntityPage>()
-  const [error, setError] = useState<Error>()
+  const [result, setResult] = useState<{ key: string; page?: EntityPage; error?: Error }>()
   const [search, setSearch] = useState('')
+  const [searchQuery, setSearchQuery] = useState('')
   const [filter, setFilter] = useState<Filter>('all')
   const [sort, setSort] = useState<Sort>('current')
   const [direction, setDirection] = useState<'asc' | 'desc'>('desc')
-  const [offset, setOffset] = useState(0)
+  const [paging, setPaging] = useState({ scope: '', offset: 0 })
   const [reload, setReload] = useState(0)
   const [exporting, setExporting] = useState(false)
   const [exportError, setExportError] = useState<Error>()
@@ -71,30 +71,40 @@ export function EntityTable({ dashboardId, specs, entityLabel, onProduct, versio
   const sortId = useId()
   const primary = specs.find(spec => spec.key === metric) ?? specs[0]
   const secondary = specs.filter(spec => spec.key !== primary?.key)
+  const scope = JSON.stringify([dashboardId, primary?.key, searchQuery, filter, sort, direction])
+  const offset = paging.scope === scope ? paging.offset : 0
+  const key = JSON.stringify([scope, offset, reload, version])
+  const page = result?.key === key ? result.page : undefined
+  const error = result?.key === key ? result.error : undefined
 
   // Debounce typing so a search does not fire one request per keystroke.
   useEffect(() => {
-    const timer = setTimeout(() => setOffset(0), 250)
+    const timer = setTimeout(() => setSearchQuery(search), 250)
     return () => clearTimeout(timer)
   }, [search])
 
   useEffect(() => {
+    setPaging({ scope, offset: 0 })
+  }, [scope])
+
+  useEffect(() => {
     let active = true
-    setError(undefined)
     api.entities(dashboardId, {
-      search, presence: filter, sort, direction, offset, limit: pageSize, metric: primary?.key,
+      search: searchQuery, presence: filter, sort, direction, offset, limit: pageSize, metric: primary?.key,
+    }).then(page => {
+      if (active) setResult({ key, page })
+    }).catch(problem => {
+      if (active) setResult({ key, error: problem instanceof Error ? problem : new Error('无法读取明细。') })
     })
-      .then(value => { if (active) setPage(value) })
-      .catch(problem => { if (active) setError(problem instanceof Error ? problem : new Error('无法读取明细。')) })
     return () => { active = false }
-  }, [dashboardId, search, filter, sort, direction, offset, reload, version, primary?.key])
+  }, [key, dashboardId, searchQuery, filter, sort, direction, offset, primary?.key])
 
   async function exportAll() {
     setExporting(true)
     setExportError(undefined)
     try {
       await api.exportComparison(dashboardId, {
-        search, presence: filter, sort, direction, metric: primary?.key,
+        search: searchQuery, presence: filter, sort, direction, metric: primary?.key,
       })
     } catch (problem) {
       setExportError(problem instanceof Error ? problem : new Error('无法导出文件。'))
@@ -106,6 +116,7 @@ export function EntityTable({ dashboardId, specs, entityLabel, onProduct, versio
   const total = page?.total ?? 0
   const pageCount = Math.max(1, Math.ceil(total / pageSize))
   const currentPage = Math.floor((page?.offset ?? 0) / pageSize) + 1
+  const searchPending = search !== searchQuery
 
   return <section className="card">
     <div className="panel-heading">
@@ -120,17 +131,17 @@ export function EntityTable({ dashboardId, specs, entityLabel, onProduct, versio
       </label>
       <div className="segmented" aria-label="筛选">
         {filters.map(item => <button key={item.value} aria-pressed={filter === item.value}
-          onClick={() => { setFilter(item.value); setOffset(0) }}>{item.label}</button>)}
+          onClick={() => setFilter(item.value)}>{item.label}</button>)}
       </div>
       <label htmlFor={sortId}>排序
-        <select id={sortId} value={sort} onChange={event => { setSort(event.target.value as Sort); setOffset(0) }}>
+        <select id={sortId} value={sort} onChange={event => setSort(event.target.value as Sort)}>
           {sortOptions.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
         </select>
       </label>
-      <button className="button" onClick={() => { setDirection(value => value === 'desc' ? 'asc' : 'desc'); setOffset(0) }}>
+      <button className="button" onClick={() => setDirection(value => value === 'desc' ? 'asc' : 'desc')}>
         {direction === 'desc' ? '从高到低 ↓' : '从低到高 ↑'}
       </button>
-      <button className="button" disabled={exporting || total === 0} onClick={() => void exportAll()}>
+      <button className="button" disabled={exporting || searchPending || total === 0} onClick={() => void exportAll()}>
         {exporting ? '正在导出…' : '导出 CSV'}
       </button>
     </div>
@@ -154,9 +165,11 @@ export function EntityTable({ dashboardId, specs, entityLabel, onProduct, versio
           </table>
         </div>}
     {pageCount > 1 && <div className="title-actions pager">
-      <button className="button" disabled={currentPage === 1} onClick={() => setOffset(Math.max(0, offset - pageSize))}>上一页</button>
+      <button className="button" disabled={currentPage === 1}
+        onClick={() => setPaging({ scope, offset: Math.max(0, offset - pageSize) })}>上一页</button>
       <span>第 {currentPage} / {pageCount} 页</span>
-      <button className="button" disabled={currentPage >= pageCount} onClick={() => setOffset(offset + pageSize)}>下一页</button>
+      <button className="button" disabled={currentPage >= pageCount}
+        onClick={() => setPaging({ scope, offset: offset + pageSize })}>下一页</button>
     </div>}
     {error && <div className="title-actions">
       <button className="button" onClick={() => setReload(value => value + 1)}>重试</button>

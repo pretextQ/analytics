@@ -55,7 +55,7 @@ export function App() {
   const [productResult, setProductResult] = useState<{ dashboardId: string; entity: string; product: Product }>()
   const [productError, setProductError] = useState<Error>()
   const [retry, setRetry] = useState(0)
-  const selectedId = route.id || saved?.[0]?.id
+  const selectedId = (route.page === 'library' ? undefined : route.id) || saved?.[0]?.id
   const selected = report?.id === selectedId ? report : undefined
   const links = loadedLinks?.dashboardId === selectedId ? loadedLinks?.items : undefined
   const onImportPage = route.page === 'import' || route.page === 'library'
@@ -85,12 +85,12 @@ export function App() {
 
   useEffect(() => {
     setReportError(undefined)
-    if (!selectedId || selectedId === report?.id || route.page === 'import') return
+    if (!selectedId || selectedId === report?.id || onImportPage) return
     let active = true
     api.dashboard(selectedId).then(value => { if (active) setReport(value) })
       .catch(error => { if (active) setReportError(asError(error)) })
     return () => { active = false }
-  }, [selectedId, report?.id, route.page, retry])
+  }, [selectedId, report?.id, onImportPage, retry])
 
   useEffect(() => {
     if (!selectedId || onImportPage) return
@@ -108,11 +108,8 @@ export function App() {
     if (!selectedId || !entity) { setProductResult(undefined); return }
     let active = true
     setProductError(undefined)
-    api.entities(selectedId, { search: entity, limit: 200 }).then(page => {
-      if (!active) return
-      const found = page.items.find(item => item.entity === entity)
-      if (found) setProductResult({ dashboardId: selectedId, entity, product: found })
-      else setProductError(new Error('找不到该商品。'))
+    api.entity(selectedId, entity).then(product => {
+      if (active) setProductResult({ dashboardId: selectedId, entity, product })
     }).catch(problem => {
       if (active) setProductError(asError(problem))
     })
@@ -203,6 +200,10 @@ export function App() {
   const product = productResult && productResult.entity === route.entity
     && productResult.dashboardId === selectedId ? productResult.product : undefined
   const serviceError = selectedId ? reportError : listError
+  const compatibleBoards = saved?.filter(item => selected?.linkable && item.linkable
+    && item.id !== selected.id && item.site === selected.site
+    && item.currency === selected.currency
+    && (!item.entity_key || item.entity_key === selected.entity.key)) ?? []
 
   return <div className="shell">
     <aside className="sidebar">
@@ -237,7 +238,7 @@ export function App() {
       </div>
       <main className="content">
         {page === 'import' ? <ImportFlow onSave={onSave} />
-          : page === 'library' ? <BatchLibrary onOpen={onSave} />
+          : page === 'library' ? <BatchLibrary key={route.id} initialCurrentId={route.id} onOpen={onSave} />
           : serviceError ? <>
           <ErrorNotice error={serviceError} />
           <div className="title-actions">
@@ -277,7 +278,7 @@ export function App() {
                 {selected.linkable && <p>按{selected.entity.label}与日期把两份每日明细关联，查看不同指标之间的联动趋势。</p>}
                 {links && links.length > 0 ? <ul className="loss-list">
                   {links.map(item => <li key={item.id}>
-                    {selected.linkable && saved?.find(board => board.id === item.dashboard_id)?.linkable
+                    {compatibleBoards.some(board => board.id === item.dashboard_id)
                       ? <button className="text-link" onClick={() => openJoined(item.dashboard_id)}>{item.name}</button>
                       : <span>{item.name}</span>}
                     <button className="text-link" aria-label={'解除与「' + item.name + '」的关联'}
@@ -285,8 +286,7 @@ export function App() {
                   </li>)}
                 </ul> : <p className="table-note">还没有关联的看板。</p>}
                 <div className="title-actions">
-                  {(saved ?? []).filter(item => selected.linkable && item.linkable && item.id !== selected.id
-                    && !links?.some(link => link.dashboard_id === item.id))
+                  {compatibleBoards.filter(item => !links?.some(link => link.dashboard_id === item.id))
                     .map(item => <button key={item.id} className="button"
                       onClick={() => void link(item.id)}>关联「{item.name}」</button>)}
                 </div>

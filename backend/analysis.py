@@ -4,7 +4,7 @@ from datetime import date, timedelta
 from fractions import Fraction
 from typing import Optional
 
-from .models import EMPTY_METRICS, Period, ProductRow, Report, inline_label
+from .models import EMPTY_METRICS, Period, ProductRow, Report, inline_label, round_money_cents
 from .reports import TEMPLATES, Diagnostics, ReportTemplate, template_for
 
 # Fallback stamped on reports whose template does not name its own rule set.
@@ -35,11 +35,16 @@ def _aggregate(rows: list[ProductRow], template: ReportTemplate) -> ProductRow:
 
     if not rows:
         return ProductRow("", "", "", EMPTY_METRICS)
-    first = rows[0]
+    latest = max(rows, key=lambda row: row.day or date.min)
+    title = latest.title or max(
+        (row for row in rows if row.title), key=lambda row: row.day or date.min, default=latest,
+    ).title
+    parent = latest.parent_asin or max(
+        (row for row in rows if row.parent_asin), key=lambda row: row.day or date.min, default=latest,
+    ).parent_asin
     if template.aggregation == "last":
-        snapshot = max(rows, key=lambda row: row.day or date.min)
-        return ProductRow(first.entity, first.title, first.parent_asin, snapshot.metrics, snapshot.day)
-    return ProductRow(first.entity, first.title, first.parent_asin, _sum_rows(rows, template))
+        return ProductRow(latest.entity, title, parent, latest.metrics, latest.day)
+    return ProductRow(latest.entity, title, parent, _sum_rows(rows, template))
 
 
 def _total(period: Period, template: ReportTemplate) -> ProductRow:
@@ -67,11 +72,11 @@ def _change(current, previous) -> dict:
     }
 
 
-def _money_text(cents: int) -> str:
-    """Render integer cents the way the interface does, for use in prose."""
+def _money_text(cents: int | Fraction) -> str:
+    """Render cents the way the interface does, for use in prose."""
 
     sign = "−" if cents < 0 else ""
-    magnitude = abs(cents)
+    magnitude = abs(round_money_cents(cents))
     return f"{sign}${magnitude // 100:,}.{magnitude % 100:02d}"
 
 
@@ -84,12 +89,9 @@ def _mean_text(spec, value) -> str:
 
     if value is None:
         return "—"
-    amount = float(value)
     if spec.unit == "money":
-        return _money_text(int(round(amount)))
-    if spec.unit == "count":
-        return f"{amount:,.2f}"
-    return f"{amount:,.2f}"
+        return _money_text(value)
+    return f"{float(value):,.2f}"
 
 
 def _value_text(template: ReportTemplate, key: str, value) -> str:
@@ -130,9 +132,8 @@ def default_config(template: ReportTemplate) -> dict:
         "rules_version": rules_version_for(template),
         "metric_labels": template.labels,
         "metric_definitions": template.definitions,
-        # Shares are excluded: they describe a part of a whole, so the explore
-        # pie would compare unrelated wholes. Averages are fine to chart.
-        "explore_metrics": [spec.key for spec in template.metrics]
+        "composition_metrics": list(template.metric_keys),
+        "explore_metrics": list(template.metric_keys)
         + [spec.key for spec in template.ratios if not spec.is_ratio],
     }
 
@@ -256,18 +257,7 @@ def analyze(report: Report, rules_version: str = "", template: ReportTemplate | 
     # caller reports the recalculation through config["rules_version"].
     _ = rules_version
     template = template if template is not None else template_for(report.template)
-    current_by_entity: dict[str, list[ProductRow]] = {}
-    for row in report.current.rows:
-        current_by_entity.setdefault(row.entity, []).append(row)
-    previous_by_entity: dict[str, list[ProductRow]] = {}
-    for row in report.previous.rows:
-        previous_by_entity.setdefault(row.entity, []).append(row)
-    products = [
-        _product(
-            entity, current_by_entity.get(entity, []), previous_by_entity.get(entity, []), template,
-        )
-        for entity in current_by_entity.keys() | previous_by_entity.keys()
-    ]
+    products = entity_rows(report, template)
     primary = primary_metric(template)
     products.sort(key=lambda row: (-row["current"].get(primary, 0), row["entity"]))
     declines = _declines(products, primary)
@@ -307,38 +297,43 @@ def consecutive_batches(batches: list[dict], end_id: str, count: int) -> tuple[l
     available.
     """
 
-    # A corrected re-upload produces a second batch for the same period. Only
-    # one of them can be a point on the line, so keep the most recent: it is
-    # the one the user last confirmed.
-    newest: dict[date, dict] = {}
-    for item in batches:
-        start = _as_date(item["start"])
-        current = newest.get(start)
-        if current is None or str(item.get("created_at", "")) >= str(current.get("created_at", "")):
-            newest[start] = item
-    ordered = sorted(newest.values(), key=lambda item: _as_date(item["start"]))
-    index = next((position for position, item in enumerate(ordered) if item["id"] == end_id), None)
-    if index is None:
+    chosen = next((item for item in batches if item["id"] == end_id), None)
+    if chosen is None:
         raise ValueError("找不到所选报表批次。")
-    selected = [ordered[index]]
+
+    by_period: dict[tuple[date, date], dict] = {}
+    end_dates: set[date] = set()
+    for item in batches:
+        start, end = _as_date(item["start"]), _as_date(item["end"])
+        end_dates.add(end)
+        existing = by_period.get((start, end))
+        version = (item.get("created_at", ""), item["id"])
+        if existing is None or version > (existing.get("created_at", ""), existing["id"]):
+            by_period[start, end] = item
+
+    selected = [chosen]
     notes = []
-    cursor = index
-    while len(selected) < count and cursor > 0:
-        earlier, later = ordered[cursor - 1], ordered[cursor]
-        earlier_end = _as_date(earlier["end"])
-        later_start = _as_date(later["start"])
-        earlier_days = earlier_end - _as_date(earlier["start"])
-        later_days = _as_date(later["end"]) - later_start
-        if earlier_end + timedelta(days=1) != later_start:
-            notes.append(
-                f"{earlier['end']} 与 {later['start']} 之间不连续，趋势从 {later['start']} 开始。"
-            )
-            break
-        if earlier_days != later_days:
+    start, end = _as_date(chosen["start"]), _as_date(chosen["end"])
+    length = end - start
+    while len(selected) < count and start > date.min:
+        previous_end = start - timedelta(days=1)
+        earlier = by_period.get((previous_end - length, previous_end)) if previous_end - date.min >= length else None
+        if earlier is not None:
+            selected.append(earlier)
+            start = _as_date(earlier["start"])
+            continue
+        if previous_end in end_dates:
             notes.append("两期长度不同，趋势在长度变化处截断。")
             break
-        selected.append(earlier)
-        cursor -= 1
+        earlier = max(
+            (item for item in batches if _as_date(item["start"]) < start),
+            key=lambda item: _as_date(item["start"]), default=None,
+        )
+        if earlier is not None:
+            notes.append(
+                f"{earlier['end']} 与 {start.isoformat()} 之间不连续，趋势从 {start.isoformat()} 开始。"
+            )
+        break
     if len(selected) < count:
         notes.append(f"报表库中只有 {len(selected)} 个连续周期，少于请求的 {count} 个。")
     return list(reversed(selected)), notes
@@ -360,7 +355,7 @@ def trend_series(
     for meta, period in loaded:
         totals = period_totals(period, template)
         value = totals.get(metric)
-        if first_value is None and value is not None:
+        if not points:
             first_value = value
         points.append({
             "batch_id": meta["id"],
@@ -389,7 +384,7 @@ def trend_series(
             "last": points[-1]["end"] if points else None,
             "min": min(values) if values else None,
             "max": max(values) if values else None,
-            "total": sum(values) if values else None,
+            "total": sum(values) if values and metric in template.metric_keys else None,
         },
     }
 
@@ -404,7 +399,7 @@ def primary_metric(template: ReportTemplate) -> str:
 
 def _declines(products: list[dict], primary: str) -> list[dict]:
     return sorted(
-        (row for row in products if (row["changes"].get(primary) or {}).get("absolute", 0) < 0),
+        (row for row in products if ((row["changes"].get(primary) or {}).get("absolute") or 0) < 0),
         key=lambda row: (row["changes"][primary]["absolute"], row["entity"]),
     )
 
@@ -598,9 +593,7 @@ PRESENCE_FILTERS = {"all", "decline", "current_only", "previous_only"}
 SORT_FIELDS = {"current", "change", "relative", "entity", "title"}
 
 
-def analysis_summary(products: list[dict], declines: list[dict], primary: str) -> dict:
-    """The rows the charts and attribution cards draw, for one metric."""
-
+def analysis_summary(products: list[dict], declines: list[dict], primary: str, *, additive: bool = True) -> dict:
     """The slice of the entity list the first screen actually draws.
 
     The dashboard ships aggregates and the rows the charts and the attribution
@@ -612,10 +605,16 @@ def analysis_summary(products: list[dict], declines: list[dict], primary: str) -
         return abs((row["changes"].get(primary) or {}).get("absolute") or 0)
 
     change_top = sorted(products, key=lambda row: (-absolute(row), row["entity"]))[:SUMMARY_TOP]
-    by_current = sorted(
-        products, key=lambda row: (-(row["current"].get(primary) or 0), row["entity"]),
-    )
-    composition_top = by_current[:COMPOSITION_TOP]
+    composition = {"top": [], "other": 0, "total": None}
+    if additive:
+        by_current = sorted(
+            products, key=lambda row: (-(row["current"].get(primary) or 0), row["entity"]),
+        )
+        composition = {
+            "top": by_current[:COMPOSITION_TOP],
+            "other": sum(row["current"].get(primary) or 0 for row in by_current[COMPOSITION_TOP:]),
+            "total": sum(row["current"].get(primary) or 0 for row in by_current),
+        }
     return {
         "entities": len(products),
         "primary_metric": primary,
@@ -623,11 +622,7 @@ def analysis_summary(products: list[dict], declines: list[dict], primary: str) -
         "decline_loss": sum(absolute(row) for row in declines),
         "declines": declines[:2],
         "change_top": change_top,
-        "composition": {
-            "top": composition_top,
-            "other": sum(row["current"].get(primary) or 0 for row in by_current[COMPOSITION_TOP:]),
-            "total": sum(row["current"].get(primary) or 0 for row in by_current),
-        },
+        "composition": composition,
     }
 
 
@@ -658,6 +653,7 @@ def query_entities(
     metric: str | None = None,
     offset: int = 0,
     limit: int = 50,
+    products: list[dict] | None = None,
 ) -> dict:
     """Filter, order and page the entity detail rows.
 
@@ -676,7 +672,9 @@ def query_entities(
     if key not in template.metric_keys and key not in {spec.key for spec in template.ratios}:
         raise ValueError(f"unknown metric: {key}")
 
-    rows = entity_rows(report, template)
+    primary = primary_metric(template)
+    rows = products if products is not None else entity_rows(report, template)
+    declines = sum(((row["changes"].get(primary) or {}).get("absolute") or 0) < 0 for row in rows)
     needle = search.strip().casefold()
     if needle:
         rows = [
@@ -729,6 +727,6 @@ def query_entities(
         "search": search,
         "sort": sort,
         "direction": "desc" if descending else "asc",
-        "declines": len(_declines(entity_rows(report, template), primary_metric(template))),
-        "primary_metric": primary_metric(template),
+        "declines": declines,
+        "primary_metric": primary,
     }

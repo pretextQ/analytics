@@ -10,16 +10,20 @@ import { changeTone, inlineLabel, metricText, periodText, presenceText, productN
 type ReportProps = { report: Dashboard; onProduct: (entity: string) => void }
 
 /** Load the chart rows for one metric without pulling the whole entity list. */
-function useMetricSummary(dashboardId: string, metric: string, config: DashboardConfig) {
-  const [summary, setSummary] = useState<AnalysisSummary>()
-  const key = dashboardId + '/' + metric + '/' + config.rules_version + '/' + config.explore_metric
+function useMetricSummary(dashboardId: string, metric: string, rulesVersion: string) {
+  const [attempt, setAttempt] = useState(0)
+  const key = JSON.stringify([dashboardId, metric, rulesVersion, attempt])
+  const [result, setResult] = useState<{ key: string; summary?: AnalysisSummary; error?: Error }>()
   useEffect(() => {
     let active = true
-    api.summary(dashboardId, metric).then(value => { if (active) setSummary(value) })
-      .catch(() => { if (active) setSummary(undefined) })
+    api.summary(dashboardId, metric).then(summary => {
+      if (active) setResult({ key, summary })
+    }).catch(problem => {
+      if (active) setResult({ key, error: problem instanceof Error ? problem : new Error('无法读取图表数据。') })
+    })
     return () => { active = false }
   }, [key, dashboardId, metric])
-  return summary
+  return { result: result?.key === key ? result : undefined, retry: () => setAttempt(value => value + 1) }
 }
 
 export function ReportPills({ report }: { report: Dashboard }) {
@@ -106,12 +110,13 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
   // Reload the detail list when the dashboard identity or config changes.
   const reportVersion = report.created_at + report.name + report.config.explore_metric
   const nameId = useId()
-  const primary = report.metrics[0]
+  const metric = report.analysis.primary_metric
+  const primary = specOf(report.metrics, metric)
+  const primaryLabel = primary?.label ?? '指标'
   const entityLabel = report.entity.label
-  const trendMetric = report.analysis.primary_metric
   return <>
     <header className="page-title">
-      <div><h1>{report.name}</h1><p>对比两期{primary?.label ?? '指标'}及其构成。</p></div>
+      <div><h1>{report.name}</h1><p>对比两期{primaryLabel}及其构成。</p></div>
       <div className="title-actions">{savedSelector}{importLink}</div>
     </header>
     <section className="card name-card">
@@ -130,44 +135,44 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
     <MetricCards comparison={report.analysis.totals} config={report.config} specs={report.metrics} />
     {report.analysis.timeseries?.available && <section className="card chart-card">
       <div className="panel-heading">
-        <h2>{primary?.label}每日趋势</h2>
+        <h2>{primaryLabel}每日趋势</h2>
         <span className="chip">{report.periods.current.grain === 'daily' ? '每日明细' : '按日汇总'}</span>
       </div>
-      <p>本期有 {report.analysis.timeseries.days.length} 天的{primary?.label}明细，两期从各自的开始日期按天对齐。</p>
+      <p>本期有 {report.analysis.timeseries.days.length} 天的{primaryLabel}明细，两期从各自的开始日期按天对齐。</p>
       <TrendChart current={{
           start: report.periods.current.start,
           days: report.analysis.timeseries.days,
-          values: report.analysis.timeseries.series[trendMetric] ?? [],
+          values: report.analysis.timeseries.series[metric] ?? [],
         }}
-        previous={report.analysis.timeseries.previous?.series[trendMetric]?.length
+        previous={report.analysis.timeseries.previous?.series[metric]?.length
           ? {
             start: report.periods.previous.start,
             days: report.analysis.timeseries.previous.days,
-            values: report.analysis.timeseries.previous.series[trendMetric] ?? [],
+            values: report.analysis.timeseries.previous.series[metric] ?? [],
           }
           : undefined}
-        spec={specOf(report.metrics, trendMetric)} />
+        spec={primary} />
     </section>}
     <div className="overview-grid">
       <section className="card chart-card">
-        <h2>{primary?.label}变化</h2><p>按{entityLabel}查看两期{primary?.label}差额，最多显示变化最大的 8 个{entityLabel}。</p>
-        <ChangeChart rows={report.analysis.summary.change_top} metric={primary?.key ?? 'sales_cents'}
+        <h2>{primaryLabel}变化</h2><p>按{entityLabel}查看两期{primaryLabel}差额，最多显示变化最大的 8 个{entityLabel}。</p>
+        <ChangeChart rows={report.analysis.summary.change_top} metric={metric}
           spec={primary} entityLabel={entityLabel} onProduct={onProduct} />
       </section>
       <section className="card chart-card">
-        <h2>本期{primary?.label}构成</h2><p>按{entityLabel}查看本期{primary?.label}占比。</p>
+        <h2>本期{primaryLabel}构成</h2><p>按{entityLabel}查看本期{primaryLabel}占比。</p>
         <CompositionChart rows={report.analysis.summary.composition.top}
           other={report.analysis.summary.composition.other}
           total={report.analysis.summary.composition.total}
-          metric={primary?.key ?? 'sales_cents'} spec={primary} onProduct={onProduct} />
+          metric={metric} spec={primary} onProduct={onProduct} />
       </section>
     </div>
     <Findings declines={report.analysis.summary.declines} declineCount={report.analysis.summary.decline_count}
       declineLoss={report.analysis.summary.decline_loss} onProduct={onProduct}
-      spec={specOf(report.metrics, trendMetric)} entityLabel={entityLabel} />
+      spec={primary} entityLabel={entityLabel} />
     {linksPanel}
     <EntityTable dashboardId={report.id} specs={report.metrics} entityLabel={entityLabel}
-      onProduct={onProduct} version={reportVersion} />
+      metric={metric} onProduct={onProduct} version={reportVersion} />
   </>
 }
 
@@ -334,12 +339,16 @@ export function Explore({ report, onProduct, onConfig, busy, notice }: ReportPro
   notice?: ReactNode
 }) {
   const metric = report.config.explore_metric
-  const chart = report.config.explore_chart
+  const canCompose = report.config.composition_metrics.includes(metric)
+  const chart = canCompose ? report.config.explore_chart : 'bar'
   const spec = specOf(report.metrics, metric)
   const label = spec?.label ?? metric
-  const choices = report.metrics.filter(item => !item.ratio)
-  const summary = useMetricSummary(report.id, metric, report.config)
-  const configRevision = metric + report.config.explore_chart
+  const aggregation = canCompose
+    ? (report.aggregation === 'last' ? '汇总各实体最近快照' : '求和')
+    : '汇总各实体的分子与分母后求均值'
+  const choices = report.metrics.filter(item => report.config.explore_metrics.includes(item.key))
+  const { result, retry } = useMetricSummary(report.id, metric, report.config.rules_version)
+  const summary = result?.summary
   return <>
     <header className="page-title"><div><h1>数据探索</h1>
       <p>按{report.entity.label}分组，切换指标和图表查看同一份报表。</p></div></header>
@@ -352,34 +361,41 @@ export function Explore({ report, onProduct, onConfig, busy, notice }: ReportPro
           <div className="segmented" aria-label="图表类型">
             <button disabled={busy} aria-pressed={chart === 'bar'}
               onClick={() => onConfig({ explore_metric: metric, explore_chart: 'bar' })}>条形图</button>
-            <button disabled={busy} aria-pressed={chart === 'pie'}
+            <button disabled={busy || !canCompose} aria-pressed={chart === 'pie'}
               onClick={() => onConfig({ explore_metric: metric, explore_chart: 'pie' })}>饼图</button>
           </div>
         </div>
-        {summary === undefined
+        {result?.error
+          ? <><ErrorNotice error={result.error} />
+            <div className="title-actions"><button className="button" onClick={retry}>重新读取图表</button></div></>
+          : summary === undefined
           ? <p className="chart-empty" role="status">正在读取{label}数据…</p>
           : chart === 'bar'
             ? <CompareChart rows={summary.change_top} metric={metric}
                 spec={spec} entityLabel={report.entity.label} onProduct={onProduct} />
             : <CompositionChart rows={summary.composition.top} other={summary.composition.other}
                 total={summary.composition.total} metric={metric}
-                spec={specOf(report.metrics, metric)} onProduct={onProduct} />}
+                spec={spec} onProduct={onProduct} />}
       </section>
       <section className="card">
         <h2>图表配置</h2>
         <h3>指标</h3>
         <div className="segmented metric-selector" aria-label="探索指标">
           {choices.map(item => <button key={item.key} disabled={busy} aria-pressed={metric === item.key}
-            onClick={() => onConfig({ explore_metric: item.key, explore_chart: chart })}>{item.label}</button>)}
+            onClick={() => onConfig({
+              explore_metric: item.key,
+              explore_chart: report.config.composition_metrics.includes(item.key) ? chart : 'bar',
+            })}>{item.label}</button>)}
         </div>
+        {!canCompose && <p className="table-note">此指标支持条形图对比。</p>}
         <dl className="explore-facts">
           <div><dt>分组字段</dt><dd>{report.entity.label}</dd></div>
-          <div><dt>汇总方式</dt><dd>{report.aggregation === 'last' ? '汇总各实体最近快照' : '求和'}</dd></div>
+          <div><dt>汇总方式</dt><dd>{aggregation}</dd></div>
           <div><dt>周期</dt><dd>{chart === 'bar' ? '本期与对照期' : '本期'}</dd></div>
         </dl>
       </section>
     </div>
     <EntityTable dashboardId={report.id} specs={report.metrics} entityLabel={report.entity.label}
-      metric={metric} onProduct={onProduct} version={report.created_at + metric + configRevision} />
+      metric={metric} onProduct={onProduct} version={report.config.rules_version} />
   </>
 }
