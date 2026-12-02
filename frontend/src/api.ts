@@ -2,17 +2,11 @@ export type DatePeriod = { start: string; end: string }
 export type Period = DatePeriod & { filename: string; row_count: number }
 export type PeriodKey = 'current' | 'previous'
 export type Field = { key: string; label: string; header: string | null; required: boolean }
-export type Metric = 'sales_cents' | 'units' | 'sessions' | 'conversion'
-export type ChartMetric = 'sales' | 'units'
-export type ChartType = 'bar' | 'pie'
-export type Metrics = {
-  sales_cents: number
-  units: number
-  sessions: number
-  conversion: number | null
-}
+export type MetricKind = 'money' | 'count' | 'ratio'
+export type MetricSpec = { key: string; label: string; kind: MetricKind; ratio: boolean }
+export type Metrics = Record<string, number | null>
 export type Change = { absolute: number | null; relative: number | null }
-export type Comparison = Record<PeriodKey, Metrics> & { changes: Record<Metric, Change> }
+export type Comparison = Record<PeriodKey, Metrics> & { changes: Record<string, Change> }
 export type Product = Comparison & {
   asin: string
   title: string
@@ -21,10 +15,12 @@ export type Product = Comparison & {
   observations: string[]
   suggestions: string[]
 }
-export type ChartConfig = { explore_metric: ChartMetric; explore_chart: ChartType }
+export type ChartConfig = { explore_metric: string; explore_chart: 'bar' | 'pie' }
 export type DashboardConfig = ChartConfig & {
   rules_version: string
-  metric_definitions: Record<'sales' | 'units' | 'sessions' | 'conversion', string>
+  metric_labels: Record<string, string>
+  metric_definitions: Record<string, string>
+  explore_metrics: string[]
 }
 export type DashboardSummary = {
   id: string
@@ -40,15 +36,25 @@ type Report = Omit<DashboardSummary, 'id' | 'created_at'> & {
   fields: Record<PeriodKey, Field[]>
   warnings: string[]
   config: DashboardConfig
+  metrics: MetricSpec[]
   analysis: {
     totals: Comparison
     products: Product[]
     declines: Product[]
     period_days: number
+    primary_metric: string
   }
 }
 export type Dashboard = Report & Pick<DashboardSummary, 'id' | 'created_at'>
-export type Preview = Report & { preview_id: string }
+export type Preview = Report & { preview_id: string; template_key: string }
+export type TemplateInfo = {
+  key: string
+  name: string
+  site: string
+  currency: string
+  metrics: MetricSpec[]
+  fields: { key: string; label: string; required: boolean; header: string }[]
+}
 
 type Issue = { period?: string; row?: number; field?: string; message: string }
 
@@ -79,8 +85,9 @@ function json(method: string, body: unknown): RequestInit {
 export const api = {
   list: () => request<{ dashboards: DashboardSummary[] }>('/dashboards'),
   dashboard: (id: string) => request<Dashboard>('/dashboards/' + encodeURIComponent(id)),
+  templates: () => request<{ templates: TemplateInfo[] }>('/templates'),
   preview: (body: FormData) => request<Preview>('/preview', { method: 'POST', body }),
-  demo: () => request<Preview>('/preview/demo', { method: 'POST' }),
+  demo: (template?: string) => request<Preview>('/preview/demo' + (template ? '?template=' + encodeURIComponent(template) : ''), { method: 'POST' }),
   save: (preview: Preview, name: string) => request<Dashboard>('/dashboards', json('POST', {
     preview_id: preview.preview_id,
     name: name.trim() || preview.name,

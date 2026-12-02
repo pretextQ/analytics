@@ -3,22 +3,10 @@ from __future__ import annotations
 from fractions import Fraction
 from typing import Optional
 
-from .models import Period, ProductRow, Report
+from .models import EMPTY_METRICS, Period, ProductRow, Report
+from .reports import Diagnostics, ReportTemplate, template_for
 
 RULES_VERSION = "amazon-us-v1"
-METRIC_DEFINITIONS = {
-    "sales": "两期分别汇总子 ASIN 的订购商品销售额。以美分保存，显示为美元。",
-    "units": "两期分别汇总全部子 ASIN 的订购件数。",
-    "sessions": "两期分别汇总全部子 ASIN 的商品会话数，包含所有会话渠道。",
-    "conversion": "订购件数 ÷ 商品会话数。整体口径为合计件数 ÷ 合计会话数。零会话时无值。",
-}
-DEFAULT_CONFIG = {
-    "explore_metric": "sales",
-    "explore_chart": "bar",
-    "rules_version": RULES_VERSION,
-    "metric_definitions": METRIC_DEFINITIONS,
-}
-MISSING_ROW = ProductRow("", "", "", 0, 0, 0)
 DECLINE_THRESHOLD = Fraction(-1, 10)
 
 
@@ -26,22 +14,16 @@ def _conversion(units: int, sessions: int) -> Optional[Fraction]:
     return Fraction(units, sessions) if sessions else None
 
 
-def _metrics(row: ProductRow) -> dict:
-    return {
-        "sales_cents": row.sales_cents,
-        "units": row.units,
-        "sessions": row.sessions,
-        "conversion": _conversion(row.units, row.sessions),
-    }
+def _row_metrics(row: ProductRow, template: ReportTemplate) -> dict:
+    metrics = {spec.key: row.metrics.get(spec.key, 0) for spec in template.metrics}
+    for spec in template.ratios:
+        metrics[spec.key] = spec.compute(row.metrics)
+    return metrics
 
 
-def _total(period: Period) -> ProductRow:
-    return ProductRow(
-        "", "", "",
-        sum(row.sales_cents for row in period.rows),
-        sum(row.units for row in period.rows),
-        sum(row.sessions for row in period.rows),
-    )
+def _total(period: Period, template: ReportTemplate) -> ProductRow:
+    values = {spec.key: sum(row.metrics.get(spec.key, 0) for row in period.rows) for spec in template.metrics}
+    return ProductRow("", "", "", values)
 
 
 def _relative(current, previous):
@@ -59,32 +41,55 @@ def _change(current, previous) -> dict:
     }
 
 
-def _comparison(current: ProductRow, previous: ProductRow) -> dict:
-    now, before = _metrics(current), _metrics(previous)
+def _comparison(current: ProductRow, previous: ProductRow, template: ReportTemplate) -> dict:
+    now, before = _row_metrics(current, template), _row_metrics(previous, template)
     changes = {key: _change(now[key], before[key]) for key in now}
     for metrics in (now, before):
-        if metrics["conversion"] is not None:
-            metrics["conversion"] = float(metrics["conversion"])
+        for spec in template.ratios:
+            if metrics[spec.key] is not None:
+                metrics[spec.key] = float(metrics[spec.key])
     return {"current": now, "previous": before, "changes": changes}
 
 
-def _diagnostics(current: ProductRow, previous: ProductRow, presence: str, changes: dict) -> tuple[list[str], list[str]]:
+def default_config(template: ReportTemplate) -> dict:
+    explore_metric = template.metrics[0].key if template.metrics else ""
+    return {
+        "explore_metric": explore_metric,
+        "explore_chart": "bar",
+        "rules_version": RULES_VERSION,
+        "metric_labels": template.labels,
+        "metric_definitions": template.definitions,
+        "explore_metrics": [spec.key for spec in template.metrics],
+    }
+
+
+def _diagnostics(
+    current: ProductRow, previous: ProductRow, presence: str, changes: dict,
+    template: ReportTemplate, rules: Diagnostics,
+) -> tuple[list[str], list[str]]:
     if presence == "previous_only":
         return ["该商品仅出现在上期文件，本期加总按 0 处理。"], ["核查本期导出是否完整，以及商品是否在售或缺货。"]
     if presence == "current_only":
         return ["该商品仅出现在本期文件，上期加总按 0 处理。"], ["核查上期导出范围或商品首次上架日期。"]
 
     observations, suggestions = [], []
-    if not current.sessions or not previous.sessions:
+    sessions_metric = rules.traffic
+    if not previous.metrics.get(sessions_metric, 0) or not current.metrics.get(sessions_metric, 0):
         observations.append("至少一期商品会话数为 0，无法比较两期单位会话销量比。")
-    if changes["sales_cents"]["absolute"] >= 0:
+    if changes[rules.primary]["absolute"] >= 0:
         return observations or ["本期销售额持平或上升。"], suggestions
 
     observations.append("本期订购商品销售额低于上期。")
-    sessions_change = _relative(current.sessions, previous.sessions)
+    sessions_change = _relative(
+        current.metrics.get(sessions_metric, 0), previous.metrics.get(sessions_metric, 0)
+    )
     conversion_change = _relative(
-        _conversion(current.units, current.sessions),
-        _conversion(previous.units, previous.sessions),
+        _conversion(
+            current.metrics.get("units", 0), current.metrics.get(sessions_metric, 0),
+        ),
+        _conversion(
+            previous.metrics.get("units", 0), previous.metrics.get(sessions_metric, 0),
+        ),
     )
     if sessions_change is not None and sessions_change <= DECLINE_THRESHOLD:
         observations.append("商品会话数较上期下滑至少 10%。")
@@ -92,9 +97,11 @@ def _diagnostics(current: ProductRow, previous: ProductRow, presence: str, chang
     if conversion_change is not None and conversion_change <= DECLINE_THRESHOLD:
         observations.append("单位会话销量比较上期下滑至少 10%。")
         suggestions.append("核查价格、促销、购物车占有率和详情页近期变化。")
-    if current.units and previous.units:
+    numerator, denominator = rules.unit_price_numerator, rules.unit_price_denominator
+    if current.metrics.get(denominator, 0) and previous.metrics.get(denominator, 0):
         unit_sales_change = _relative(
-            Fraction(current.sales_cents, current.units), Fraction(previous.sales_cents, previous.units)
+            Fraction(current.metrics.get(numerator, 0), current.metrics.get(denominator, 0)),
+            Fraction(previous.metrics.get(numerator, 0), previous.metrics.get(denominator, 0)),
         )
         if unit_sales_change is not None and unit_sales_change <= DECLINE_THRESHOLD:
             observations.append("每件订购商品的平均销售额较上期下滑至少 10%。")
@@ -104,16 +111,22 @@ def _diagnostics(current: ProductRow, previous: ProductRow, presence: str, chang
     return observations, suggestions
 
 
-def _product(asin: str, current_by_asin: dict, previous_by_asin: dict) -> dict:
-    current = current_by_asin.get(asin, MISSING_ROW)
-    previous = previous_by_asin.get(asin, MISSING_ROW)
+def _product(
+    asin: str, current_by_asin: dict, previous_by_asin: dict, template: ReportTemplate,
+) -> dict:
+    current = current_by_asin.get(asin, None)
+    previous = previous_by_asin.get(asin, None)
     presence = "both"
-    if current is MISSING_ROW:
-        presence = "previous_only"
-    elif previous is MISSING_ROW:
-        presence = "current_only"
-    comparison = _comparison(current, previous)
-    observations, suggestions = _diagnostics(current, previous, presence, comparison["changes"])
+    if current is None:
+        presence, current = "previous_only", ProductRow(asin, "", "", EMPTY_METRICS)
+    elif previous is None:
+        presence, previous = "current_only", ProductRow(asin, "", "", EMPTY_METRICS)
+    comparison = _comparison(current, previous, template)
+    rules = template.diagnostics
+    if rules is None:
+        observations, suggestions = [], []
+    else:
+        observations, suggestions = _diagnostics(current, previous, presence, comparison["changes"], template, rules)
     return {
         "asin": asin,
         "title": current.title or previous.title or asin,
@@ -125,25 +138,28 @@ def _product(asin: str, current_by_asin: dict, previous_by_asin: dict) -> dict:
     }
 
 
-def analyze(report: Report, rules_version: str = RULES_VERSION) -> dict:
+def analyze(report: Report, rules_version: str = RULES_VERSION, template: ReportTemplate | None = None) -> dict:
     if rules_version != RULES_VERSION:
         raise ValueError(f"Unsupported analysis rules version: {rules_version}")
+    template = template if template is not None else template_for(report.template)
     current_by_asin = {row.asin: row for row in report.current.rows}
     previous_by_asin = {row.asin: row for row in report.previous.rows}
     products = [
-        _product(asin, current_by_asin, previous_by_asin)
+        _product(asin, current_by_asin, previous_by_asin, template)
         for asin in current_by_asin.keys() | previous_by_asin.keys()
     ]
-    products.sort(key=lambda row: (-row["current"]["sales_cents"], row["asin"]))
+    primary = template.diagnostics.primary if template.diagnostics else (template.metrics[0].key if template.metrics else "sales_cents")
+    products.sort(key=lambda row: (-row["current"].get(primary, 0), row["asin"]))
     declines = sorted(
-        (row for row in products if row["changes"]["sales_cents"]["absolute"] < 0),
-        key=lambda row: (row["changes"]["sales_cents"]["absolute"], row["asin"]),
+        (row for row in products if row["changes"].get(primary, {}).get("absolute", 0) < 0),
+        key=lambda row: (row["changes"][primary]["absolute"], row["asin"]),
     )
     return {
-        "totals": _comparison(_total(report.current), _total(report.previous)),
+        "totals": _comparison(_total(report.current, template), _total(report.previous, template), template),
         "products": products,
         "declines": declines,
         "period_days": (report.current.end - report.current.start).days + 1,
+        "primary_metric": primary,
     }
 
 
@@ -158,11 +174,19 @@ def dashboard_summary(report: Report, name: str) -> dict:
     }
 
 
-def dashboard_view(report: Report, name: str, config: dict) -> dict:
+def dashboard_view(report: Report, name: str, config: dict, template: ReportTemplate | None = None) -> dict:
+    template = template if template is not None else template_for(report.template)
     return {
         **dashboard_summary(report, name),
         "fields": report.fields,
         "warnings": report.warnings,
         "config": config,
-        "analysis": analyze(report, config["rules_version"]),
+        "metrics": [
+            {"key": spec.key, "label": spec.label, "kind": spec.kind, "ratio": False}
+            for spec in template.metrics
+        ] + [
+            {"key": spec.key, "label": spec.label, "kind": "ratio", "ratio": True}
+            for spec in template.ratios
+        ],
+        "analysis": analyze(report, config["rules_version"], template),
     }

@@ -70,6 +70,81 @@ class ReportApiTests(TestCase):
         with TestClient(create_app(DashboardStore(self.database))) as restarted_again:
             self.assertEqual(restarted_again.get(endpoint).json(), updated.json())
 
+    def test_legacy_report_rows_database_is_migrated_in_place(self):
+        """A database written before the long-table change must keep working."""
+
+        import duckdb
+
+        legacy = self.data_dir / "lanshu.duckdb"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        with duckdb.connect(str(legacy)) as connection:
+            connection.execute("""
+                CREATE TABLE dashboards (
+                    id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL, template VARCHAR NOT NULL,
+                    site VARCHAR NOT NULL, currency VARCHAR NOT NULL, is_demo BOOLEAN NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    current_start DATE NOT NULL, current_end DATE NOT NULL,
+                    current_filename VARCHAR NOT NULL, current_row_count INTEGER NOT NULL,
+                    previous_start DATE NOT NULL, previous_end DATE NOT NULL,
+                    previous_filename VARCHAR NOT NULL, previous_row_count INTEGER NOT NULL,
+                    fields JSON NOT NULL, warnings JSON NOT NULL, config JSON NOT NULL
+                );
+                CREATE TABLE report_rows (
+                    dashboard_id VARCHAR NOT NULL,
+                    period VARCHAR NOT NULL CHECK (period IN ('current', 'previous')),
+                    asin VARCHAR NOT NULL, title VARCHAR NOT NULL, parent_asin VARCHAR NOT NULL,
+                    sales_cents BIGINT NOT NULL, units BIGINT NOT NULL, sessions BIGINT NOT NULL,
+                    PRIMARY KEY (dashboard_id, period, asin)
+                );
+                INSERT INTO dashboards (id, name, template, site, currency, is_demo,
+                    current_start, current_end, current_filename, current_row_count,
+                    previous_start, previous_end, previous_filename, previous_row_count,
+                    fields, warnings, config)
+                VALUES ('legacyone', '旧看板', 'amazon-us-sales-traffic-v1', 'US', 'USD', false,
+                    DATE '2026-11-23', DATE '2026-11-29', 'c.csv', 1,
+                    DATE '2026-11-16', DATE '2026-11-22', 'p.csv', 1,
+                    '{"current": [], "previous": []}', '[]',
+                    '{"explore_metric": "units", "explore_chart": "pie", "rules_version": "amazon-us-v1"}');
+                INSERT INTO report_rows VALUES ('legacyone', 'current', 'B0LEGACY01', '旧商品', 'B0PARENT01', 5000, 4, 50);
+                INSERT INTO report_rows VALUES ('legacyone', 'previous', 'B0LEGACY01', '旧商品', 'B0PARENT01', 8000, 8, 100);
+            """)
+
+        client = TestClient(create_app(DashboardStore(legacy)))
+        self.addCleanup(client.close)
+        dashboard = client.get("/api/dashboards/legacyone")
+        self.assertEqual(dashboard.status_code, 200, dashboard.text)
+        body = dashboard.json()
+        self.assertEqual(body["name"], "旧看板")
+        self.assertEqual(body["config"]["explore_chart"], "pie")
+        self.assertEqual(body["config"]["explore_metric"], "units")
+        self.assertIn("metric_definitions", body["config"])
+        self.assertEqual(body["analysis"]["totals"]["current"]["sales_cents"], 5000)
+        self.assertEqual(body["analysis"]["totals"]["previous"]["sales_cents"], 8000)
+        self.assertAlmostEqual(body["analysis"]["totals"]["current"]["conversion"], 4 / 50)
+        self.assertEqual([product["asin"] for product in body["analysis"]["products"]], ["B0LEGACY01"])
+
+        with duckdb.connect(str(legacy)) as connection:
+            tables = {item[0] for item in connection.execute(
+                "SELECT table_name FROM information_schema.tables"
+            ).fetchall()}
+            self.assertNotIn("report_rows", tables)
+            self.assertEqual(
+                connection.execute("SELECT count(*) FROM report_metrics").fetchone()[0], 6
+            )
+
+        preview = client.post(
+            "/api/preview", data=DATES,
+            files={
+                "file_current": ("本期.csv", CURRENT.encode("utf-8-sig"), "text/csv"),
+                "file_previous": ("上期.csv", PREVIOUS.encode("utf-8"), "text/csv"),
+            },
+        ).json()
+        saved = client.post("/api/dashboards", json={
+            "preview_id": preview["preview_id"], "name": "新看板",
+        })
+        self.assertEqual(saved.status_code, 201, saved.text)
+        self.assertEqual(len(client.get("/api/dashboards").json()["dashboards"]), 2)
+
     def test_saved_dashboard_accepts_custom_and_updated_names(self):
         preview = self.preview().json()
         saved = self.client.post("/api/dashboards", json={
@@ -93,6 +168,9 @@ class ReportApiTests(TestCase):
         for payload in ({"name": ""}, {"name": "x" * 81}):
             with self.subTest(payload=payload):
                 self.assertEqual(self.client.patch(endpoint, json=payload).status_code, 422)
+        unknown_metric = self.client.patch(f"{endpoint}/config", json={"explore_metric": "not_a_metric"})
+        self.assertEqual(unknown_metric.status_code, 422, unknown_metric.text)
+        self.assertEqual(self.client.get(endpoint).json()["config"]["explore_metric"], "units")
         self.assertEqual(self.client.patch("/api/dashboards/missing", json={"name": "名称"}).status_code, 404)
 
     def test_duplicate_asins_bad_amount_and_missing_headers_report_periods(self):
@@ -113,6 +191,7 @@ class ReportApiTests(TestCase):
             {"previous_start": "2026-02-30"},
             {"site": "GB"},
             {"currency": "GBP"},
+            {"template": "does-not-exist"},
         ):
             with self.subTest(metadata=metadata):
                 result = self.preview(**metadata)

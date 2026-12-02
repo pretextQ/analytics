@@ -1,7 +1,58 @@
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date
+from fractions import Fraction
+from typing import Optional
+
+
+@dataclass(frozen=True)
+class MetricSpec:
+    """A metric imported directly from a source file."""
+
+    key: str
+    label: str
+    kind: str
+    definition: str = ""
+
+    def parse(self, value: str) -> int:
+        from .reports import _integer, _money
+
+        return _money(value) if self.kind == "money" else _integer(value)
+
+
+@dataclass(frozen=True)
+class RatioSpec:
+    """A metric derived from two imported metrics of the same row."""
+
+    key: str
+    label: str
+    numerator: str
+    denominator: str
+    definition: str = ""
+
+    def compute(self, values: Mapping[str, int]) -> Optional[Fraction]:
+        denominator = values.get(self.denominator, 0)
+        if not denominator:
+            return None
+        return Fraction(values.get(self.numerator, 0), denominator)
+
+
+class ZeroMetrics(Mapping[str, int]):
+    """Metric mapping that reports 0 for every key, used for a missing row."""
+
+    def __getitem__(self, key: str) -> int:
+        return 0
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+
+EMPTY_METRICS = ZeroMetrics()
 
 
 @dataclass(frozen=True)
@@ -9,9 +60,7 @@ class ProductRow:
     asin: str
     title: str
     parent_asin: str
-    sales_cents: int
-    units: int
-    sessions: int
+    metrics: Mapping[str, int]
 
 
 @dataclass(frozen=True)

@@ -47,6 +47,6 @@ class CsvValidationTests(TestCase):
         current = PeriodInput(date(2026, 11, 23), date(2026, 11, 29), "current.csv", b"")
         previous = PeriodInput(date(2026, 11, 19), date(2026, 11, 24), "previous.csv", b"")
         with self.assertRaises(ReportValidationError) as report:
-            parse_report(current, previous, site="US", currency="USD")
+            parse_report(current, previous)
         self.assertEqual(len(report.exception.errors), 2)
         self.assertTrue(all(error["field"] == "日期范围" for error in report.exception.errors))

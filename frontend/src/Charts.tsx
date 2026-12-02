@@ -5,7 +5,7 @@ import { init, use } from 'echarts/core'
 import type { EChartsType } from 'echarts/core'
 import type { EChartsOption } from 'echarts'
 import { CanvasRenderer } from 'echarts/renderers'
-import type { ChartMetric, Product } from './api'
+import type { MetricKind, MetricSpec, Product } from './api'
 import { metricText, productName, signedText } from './format'
 
 use([BarChart, PieChart, AriaComponent, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
@@ -29,8 +29,13 @@ function categoryAxis(products: Product[]) {
     axisTick: { show: false }, axisLine: { lineStyle: { color: '#dce4dc' } } }
 }
 
-function salesAxisLabel(cents: number) {
-  return (cents < 0 ? '−' : '') + '$' + compact.format(Math.abs(cents) / 100)
+/** Format a value-axis tick according to the metric kind. */
+function axisLabel(kind: MetricKind | undefined) {
+  if (kind === 'money') {
+    return (value: number) => (value < 0 ? '−' : '') + '$' + compact.format(Math.abs(value) / 100)
+  }
+  if (kind === 'ratio') return (value: number) => compact.format(value * 100) + '%'
+  return '{value}'
 }
 
 type ChartProps = { option: EChartsOption; label: string; onProduct: (asin: string) => void }
@@ -68,43 +73,50 @@ function Chart({ option, label, onProduct }: ChartProps) {
   return <div className="chart" role="img" aria-label={label} ref={container} />
 }
 
-export function ChangeChart({ products, onProduct }: { products: Product[]; onProduct: ChartProps['onProduct'] }) {
+export function ChangeChart({ products, metric, spec, onProduct }: {
+  products: Product[]
+  metric: string
+  spec?: MetricSpec
+  onProduct: ChartProps['onProduct']
+}) {
   const option = useMemo<EChartsOption>(() => {
     const rows = [...products].sort((a, b) =>
-      Math.abs(b.changes.sales_cents.absolute ?? 0) - Math.abs(a.changes.sales_cents.absolute ?? 0),
+      Math.abs(b.changes[metric]?.absolute ?? 0) - Math.abs(a.changes[metric]?.absolute ?? 0),
     ).slice(0, 8)
     return {
-      tooltip: { ...tooltip, trigger: 'item', valueFormatter: (value) => signedText('sales_cents', Number(value)) },
+      tooltip: { ...tooltip, trigger: 'item', valueFormatter: (value) => signedText(spec, Number(value)) },
       grid,
-      xAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: salesAxisLabel } },
+      xAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: axisLabel(spec?.kind) } },
       yAxis: categoryAxis(rows),
       series: [{
         type: 'bar', barMaxWidth: 20,
         data: rows.map(product => {
-          const delta = product.changes.sales_cents.absolute ?? 0
+          const delta = product.changes[metric]?.absolute ?? 0
           return { value: delta, name: productName(product), asin: product.asin,
             itemStyle: { color: delta < 0 ? red : green, borderRadius: 3 } }
         }),
       }],
     }
-  }, [products])
-  return <Chart label="各子 ASIN 的两期销售额变化条形图" onProduct={onProduct} option={option} />
+  }, [products, metric, spec])
+  return <Chart label={'各子 ASIN 的两期' + (spec?.label ?? metric) + '变化条形图'} onProduct={onProduct} option={option} />
 }
 
-export function CompositionChart({ products, metric, onProduct }: {
+export function CompositionChart({ products, metric, spec, onProduct }: {
   products: Product[]
-  metric: ChartMetric
+  metric: string
+  spec?: MetricSpec
   onProduct: ChartProps['onProduct']
 }) {
   const { option, total, empty } = useMemo(() => {
-    const key = metric === 'sales' ? 'sales_cents' : 'units'
-    const sorted = [...products].filter(p => p.current[key] > 0).sort((a, b) => b.current[key] - a.current[key])
-    const top = sorted.slice(0, 5).map(p => ({ name: p.asin, value: p.current[key], asin: p.asin }))
-    const remaining = sorted.slice(5).reduce((sum, p) => sum + p.current[key], 0)
+    const key = metric
+    const sorted = [...products].filter(p => (p.current[key] ?? 0) > 0)
+      .sort((a, b) => (b.current[key] ?? 0) - (a.current[key] ?? 0))
+    const top = sorted.slice(0, 5).map(p => ({ name: p.asin, value: p.current[key] ?? 0, asin: p.asin }))
+    const remaining = sorted.slice(5).reduce((sum, p) => sum + (p.current[key] ?? 0), 0)
     const names = new Map(sorted.map(p => [p.asin, productName(p)]))
     const label = (name: string) => names.get(name) ?? name
     const values = remaining > 0 ? [...top, { name: '其他商品', value: remaining }] : top
-    const sum = sorted.reduce((acc, p) => acc + p.current[key], 0)
+    const sum = sorted.reduce((acc, p) => acc + (p.current[key] ?? 0), 0)
     const chartOption: EChartsOption = {
       baseOption: {
         color: palette,
@@ -112,7 +124,7 @@ export function CompositionChart({ products, metric, onProduct }: {
           selectedMode: false, formatter: label, textStyle: { color: textStyle.color, width: 110, overflow: 'truncate' } },
         tooltip: { ...tooltip, trigger: 'item', formatter: (parameter) => {
           if (Array.isArray(parameter) || !parameter.name) return ''
-          return label(parameter.name) + '\n' + metricText(key, Number(parameter.value)) + ' · ' + parameter.percent + '%'
+          return label(parameter.name) + '\n' + metricText(spec, Number(parameter.value)) + ' · ' + parameter.percent + '%'
         } },
         series: [{
           type: 'pie', radius: ['48%', '74%'], center: ['30%', '50%'], data: values,
@@ -128,37 +140,38 @@ export function CompositionChart({ products, metric, onProduct }: {
       }],
     }
     return { option: chartOption, total: sum, empty: values.length === 0 }
-  }, [products, metric])
+  }, [products, metric, spec])
   if (empty) return <div className="chart-empty">本期暂无可展示的构成数据</div>
   return <div className="composition">
-    <Chart label="本期商品指标构成环形图" onProduct={onProduct} option={option} />
-    <div className="composition-total"><small>本期合计</small><strong>{metricText(metric === 'sales' ? 'sales_cents' : 'units', total)}</strong></div>
+    <Chart label={'本期' + (spec?.label ?? metric) + '构成环形图'} onProduct={onProduct} option={option} />
+    <div className="composition-total"><small>本期合计</small><strong>{metricText(spec, total)}</strong></div>
   </div>
 }
 
-export function CompareChart({ products, metric, onProduct }: {
+export function CompareChart({ products, metric, spec, onProduct }: {
   products: Product[]
-  metric: ChartMetric
+  metric: string
+  spec?: MetricSpec
   onProduct: ChartProps['onProduct']
 }) {
-  const key = metric === 'sales' ? 'sales_cents' : 'units'
+  const key = metric
   const option = useMemo<EChartsOption>(() => {
-    const rows = [...products].sort((a, b) => b.current[key] - a.current[key]).slice(0, 8)
+    const rows = [...products].sort((a, b) => (b.current[key] ?? 0) - (a.current[key] ?? 0)).slice(0, 8)
     const makeData = (period: 'current' | 'previous') =>
-      rows.map(p => ({ name: productName(p), value: p[period][key], asin: p.asin }))
+      rows.map(p => ({ name: productName(p), value: p[period][key] ?? 0, asin: p.asin }))
     return {
       color: [lightGreen, green],
       grid: { ...grid, bottom: 28 },
       legend: { bottom: 1 },
       tooltip: { ...tooltip, trigger: 'axis', triggerOn: 'mousemove',
-        valueFormatter: (value) => metricText(key, Number(value)) },
-      xAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: metric === 'sales' ? salesAxisLabel : '{value}' } },
+        valueFormatter: (value) => metricText(spec, Number(value)) },
+      xAxis: { ...valueAxis, axisLabel: { ...valueAxis.axisLabel, formatter: axisLabel(spec?.kind) } },
       yAxis: categoryAxis(rows),
       series: [
         { name: '对照期', type: 'bar', barMaxWidth: 15, data: makeData('previous') },
         { name: '本期', type: 'bar', barMaxWidth: 15, data: makeData('current') },
       ],
     }
-  }, [products, metric, key])
-  return <Chart label="按子 ASIN 对比两期指标的条形图" onProduct={onProduct} option={option} />
+  }, [products, metric, spec])
+  return <Chart label={'按子 ASIN 对比两期' + (spec?.label ?? metric) + '的条形图'} onProduct={onProduct} option={option} />
 }

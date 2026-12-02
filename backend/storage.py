@@ -10,6 +10,7 @@ import duckdb
 
 from .analysis import dashboard_view
 from .models import Period, ProductRow, Report
+from .reports import template_for
 
 HEADER_COLUMNS = (
     "id", "name", "template", "site", "currency", "is_demo", "created_at",
@@ -41,18 +42,24 @@ CREATE TABLE IF NOT EXISTS dashboards (
     warnings JSON NOT NULL,
     config JSON NOT NULL
 );
-CREATE TABLE IF NOT EXISTS report_rows (
+CREATE TABLE IF NOT EXISTS report_entities (
     dashboard_id VARCHAR NOT NULL,
     period VARCHAR NOT NULL CHECK (period IN ('current', 'previous')),
-    asin VARCHAR NOT NULL,
+    entity VARCHAR NOT NULL,
     title VARCHAR NOT NULL,
-    parent_asin VARCHAR NOT NULL,
-    sales_cents BIGINT NOT NULL,
-    units BIGINT NOT NULL,
-    sessions BIGINT NOT NULL,
-    PRIMARY KEY (dashboard_id, period, asin)
+    parent VARCHAR NOT NULL,
+    PRIMARY KEY (dashboard_id, period, entity)
+);
+CREATE TABLE IF NOT EXISTS report_metrics (
+    dashboard_id VARCHAR NOT NULL,
+    period VARCHAR NOT NULL CHECK (period IN ('current', 'previous')),
+    entity VARCHAR NOT NULL,
+    metric VARCHAR NOT NULL,
+    value BIGINT NOT NULL,
+    PRIMARY KEY (dashboard_id, period, entity, metric)
 );
 """
+LEGACY_METRICS = ("sales_cents", "units", "sessions")
 
 
 def data_directory() -> Path:
@@ -80,6 +87,27 @@ def _summary(record: dict) -> dict:
     return overview
 
 
+STALE_CONFIG_KEYS = {"metric_definitions", "metric_labels", "explore_metrics"}
+
+
+def _merge_config(stored: dict, template, updates: dict | None = None) -> dict:
+    """Rebuild config from template defaults, keeping user overrides.
+
+    Metric metadata comes from the template so it stays correct across
+    versions, while explore settings keep whatever the user last chose.
+    """
+
+    from .analysis import default_config
+
+    keep = {key: value for key, value in stored.items() if key not in STALE_CONFIG_KEYS}
+    merged = {**default_config(template), **keep, **(updates or {})}
+    if merged.get("explore_metric") not in template.metric_keys:
+        merged["explore_metric"] = default_config(template)["explore_metric"]
+    if merged.get("explore_chart") not in ("bar", "pie"):
+        merged["explore_chart"] = "bar"
+    return merged
+
+
 class DashboardStore:
     def __init__(self, path: Path | None = None):
         self.path = path if path is not None else data_directory() / "lanshu.duckdb"
@@ -90,6 +118,7 @@ class DashboardStore:
             if not self.path.exists():
                 return []
             with duckdb.connect(str(self.path)) as connection:
+                self._prepare(connection)
                 records = connection.execute(
                     f"SELECT {HEADER_SQL} FROM dashboards ORDER BY created_at DESC, id DESC"
                 ).fetchall()
@@ -100,14 +129,52 @@ class DashboardStore:
             if not self.path.exists():
                 return None
             with duckdb.connect(str(self.path)) as connection:
+                self._prepare(connection)
                 saved = self._load(connection, dashboard_id)
         return self._view(saved) if saved is not None else None
+
+    @staticmethod
+    def _prepare(connection) -> None:
+        connection.execute(SCHEMA)
+        DashboardStore._migrate_legacy(connection)
+
+    @staticmethod
+    def _has_table(connection, name: str) -> bool:
+        return connection.execute(
+            "SELECT count(*) FROM information_schema.tables WHERE table_name = ?", [name]
+        ).fetchone()[0] > 0
+
+    @staticmethod
+    def _migrate_legacy(connection) -> None:
+        """Move rows from the pre-long-table schema into entities and metrics."""
+
+        if not DashboardStore._has_table(connection, "report_rows"):
+            return
+        existing = connection.execute("SELECT count(*) FROM report_entities").fetchone()[0]
+        if existing:
+            connection.execute("DROP TABLE IF EXISTS report_rows")
+            return
+        connection.execute(
+            """
+            INSERT INTO report_entities (dashboard_id, period, entity, title, parent)
+            SELECT dashboard_id, period, asin, title, parent_asin FROM report_rows
+            """
+        )
+        for metric in LEGACY_METRICS:
+            connection.execute(
+                f"""
+                INSERT INTO report_metrics (dashboard_id, period, entity, metric, value)
+                SELECT dashboard_id, period, asin, ?, {metric} FROM report_rows
+                """,
+                [metric],
+            )
+        connection.execute("DROP TABLE IF EXISTS report_rows")
 
     def save(self, dashboard_id: str, report: Report, name: str, config: dict) -> dict:
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with duckdb.connect(str(self.path)) as connection:
-                connection.execute(SCHEMA)
+                self._prepare(connection)
                 saved = self._load(connection, dashboard_id)
                 if saved is None:
                     connection.execute("BEGIN TRANSACTION")
@@ -130,17 +197,29 @@ class DashboardStore:
                     for key, period in (("current", report.current), ("previous", report.previous)):
                         connection.execute(
                             """
-                            INSERT INTO report_rows
-                            SELECT ?, ?, unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), unnest(?::VARCHAR[]),
-                                   unnest(?::BIGINT[]), unnest(?::BIGINT[]), unnest(?::BIGINT[])
+                            INSERT INTO report_entities
+                            SELECT ?, ?, unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), unnest(?::VARCHAR[])
                             """,
                             [
                                 dashboard_id, key,
                                 [row.asin for row in period.rows], [row.title for row in period.rows],
-                                [row.parent_asin for row in period.rows], [row.sales_cents for row in period.rows],
-                                [row.units for row in period.rows], [row.sessions for row in period.rows],
+                                [row.parent_asin for row in period.rows],
                             ],
                         )
+                        metric_keys, entities, values = [], [], []
+                        for row in period.rows:
+                            for metric, value in row.metrics.items():
+                                metric_keys.append(metric)
+                                entities.append(row.asin)
+                                values.append(value)
+                        if metric_keys:
+                            connection.execute(
+                                """
+                                INSERT INTO report_metrics
+                                SELECT ?, ?, unnest(?::VARCHAR[]), unnest(?::VARCHAR[]), unnest(?::BIGINT[])
+                                """,
+                                [dashboard_id, key, entities, metric_keys, values],
+                            )
                     connection.execute("COMMIT")
                     saved = self._load(connection, dashboard_id)
         return self._view(saved)
@@ -150,13 +229,19 @@ class DashboardStore:
             if not self.path.exists():
                 return None
             with duckdb.connect(str(self.path)) as connection:
+                self._prepare(connection)
                 result = connection.execute(
                     "SELECT config FROM dashboards WHERE id = ?", [dashboard_id]
                 ).fetchone()
                 if result is None:
                     return None
                 if updates:
-                    config = {**json.loads(result[0]), **updates}
+                    template = template_for(
+                        connection.execute(
+                            "SELECT template FROM dashboards WHERE id = ?", [dashboard_id]
+                        ).fetchone()[0]
+                    )
+                    config = _merge_config(json.loads(result[0]), template, updates)
                     connection.execute(
                         "UPDATE dashboards SET config = ? WHERE id = ?", [json.dumps(config), dashboard_id]
                     )
@@ -175,18 +260,29 @@ class DashboardStore:
         if header is None:
             return None
         meta = dict(zip(HEADER_COLUMNS, header))
-        rows = {"current": [], "previous": []}
-        for period, *row in connection.execute(
+        rows = {"current": {}, "previous": {}}
+        for period, entity, title, parent in connection.execute(
             """
-            SELECT period, asin, title, parent_asin, sales_cents, units, sessions
-            FROM report_rows WHERE dashboard_id = ? ORDER BY asin
+            SELECT period, entity, title, parent
+            FROM report_entities WHERE dashboard_id = ? ORDER BY entity
             """,
             [dashboard_id],
         ).fetchall():
-            rows[period].append(ProductRow(*row))
+            rows[period][entity] = [title, parent, {}]
+        for period, entity, metric, value in connection.execute(
+            """
+            SELECT period, entity, metric, value
+            FROM report_metrics WHERE dashboard_id = ?
+            """,
+            [dashboard_id],
+        ).fetchall():
+            rows[period][entity][2][metric] = value
         periods = {
-            key: Period(meta[f"{key}_start"], meta[f"{key}_end"], meta[f"{key}_filename"], rows[key])
-            for key in rows
+            key: Period(
+                meta[f"{key}_start"], meta[f"{key}_end"], meta[f"{key}_filename"],
+                [ProductRow(asin, title, parent, metrics) for asin, (title, parent, metrics) in sorted(period_rows.items())],
+            )
+            for key, period_rows in rows.items()
         }
         fields, warnings, config = map(json.loads, header[len(HEADER_COLUMNS):])
         report = Report(
@@ -198,4 +294,6 @@ class DashboardStore:
     @staticmethod
     def _view(saved: tuple[dict, Report, dict]) -> dict:
         summary, report, config = saved
-        return {**summary, **dashboard_view(report, summary["name"], config)}
+        template = template_for(report.template)
+        merged = _merge_config(config, template)
+        return {**summary, **dashboard_view(report, summary["name"], merged, template)}

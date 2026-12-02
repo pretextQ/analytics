@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path, PureWindowsPath
 
-from .models import Period, ProductRow, Report
+from .models import MetricSpec, Period, ProductRow, RatioSpec, Report
 
 MAX_FILE_BYTES = 12 * 1024 * 1024
 MAX_ROWS = 20_000
@@ -32,12 +32,38 @@ class Field:
 
 
 @dataclass(frozen=True)
+class Diagnostics:
+    """Which template metrics drive the decline narrative."""
+
+    primary: str
+    traffic: str
+    conversion: str
+    unit_price_numerator: str
+    unit_price_denominator: str
+
+
+@dataclass(frozen=True)
 class ReportTemplate:
     key: str
     name: str
     site: str
     currency: str
     fields: tuple[Field, ...]
+    metrics: tuple[MetricSpec, ...]
+    ratios: tuple[RatioSpec, ...] = ()
+    diagnostics: Diagnostics | None = None
+
+    @property
+    def metric_keys(self) -> tuple[str, ...]:
+        return tuple(spec.key for spec in self.metrics)
+
+    @property
+    def definitions(self) -> dict[str, str]:
+        return {spec.key: spec.definition for spec in (*self.metrics, *self.ratios)}
+
+    @property
+    def labels(self) -> dict[str, str]:
+        return {spec.key: spec.label for spec in (*self.metrics, *self.ratios)}
 
 
 AMAZON_US = ReportTemplate(
@@ -55,7 +81,25 @@ AMAZON_US = ReportTemplate(
         Field("site", "站点", False, ("Marketplace", "Marketplace ID", "站点", "商城")),
         Field("currency", "币种", False, ("Currency", "Currency Code", "币种", "货币")),
     ),
+    metrics=(
+        MetricSpec("sales_cents", "销售额", "money", "两期分别汇总子 ASIN 的订购商品销售额。以美分保存，显示为美元。"),
+        MetricSpec("units", "订购件数", "count", "两期分别汇总全部子 ASIN 的订购件数。"),
+        MetricSpec("sessions", "访问会话", "count", "两期分别汇总全部子 ASIN 的商品会话数，包含所有会话渠道。"),
+    ),
+    ratios=(
+        RatioSpec("conversion", "单位会话销量比", "units", "sessions", "订购件数 ÷ 商品会话数。整体口径为合计件数 ÷ 合计会话数。零会话时无值。"),
+    ),
+    diagnostics=Diagnostics("sales_cents", "sessions", "conversion", "sales_cents", "units"),
 )
+
+TEMPLATES: dict[str, ReportTemplate] = {AMAZON_US.key: AMAZON_US}
+
+
+def template_for(key: str) -> ReportTemplate:
+    try:
+        return TEMPLATES[key]
+    except KeyError:
+        raise UnknownTemplateError(key) from None
 
 
 @dataclass(frozen=True)
@@ -64,6 +108,12 @@ class PeriodInput:
     end: date
     filename: str
     contents: bytes
+
+
+class UnknownTemplateError(ValueError):
+    def __init__(self, key: str):
+        super().__init__(f"未知的报表明细模板：{key}")
+        self.key = key
 
 
 class ReportValidationError(ValueError):
@@ -175,6 +225,24 @@ def _money(value: str) -> int:
     return cents
 
 
+def _check_template(template: ReportTemplate) -> None:
+    field_keys = {field.key for field in template.fields}
+    unknown = [spec.key for spec in template.metrics if spec.key not in field_keys]
+    if unknown:
+        raise ValueError(f"Template {template.key} declares metrics without matching fields: {', '.join(unknown)}")
+    ratio_keys = {spec.key for spec in template.ratios}
+    if template.diagnostics is not None:
+        used = {
+            template.diagnostics.primary, template.diagnostics.traffic,
+            template.diagnostics.unit_price_numerator, template.diagnostics.unit_price_denominator,
+        }
+        missing = sorted(used - set(template.metric_keys))
+        if template.diagnostics.conversion not in ratio_keys:
+            missing.append(template.diagnostics.conversion)
+        if missing:
+            raise ValueError(f"Template {template.key} diagnostics reference unknown metrics: {', '.join(missing)}")
+
+
 def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) -> tuple[Period, list[dict]]:
     import pandas as pd
 
@@ -206,20 +274,20 @@ def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) ->
             errors.append(issue(period, "两期报表都必须使用 USD。", row=row_number, field=field_labels["currency"]))
 
         parsed = {}
-        for key, parse in (("sales_cents", _money), ("units", _integer), ("sessions", _integer)):
+        for spec in template.metrics:
             try:
-                parsed[key] = parse(getattr(record, key))
+                parsed[spec.key] = spec.parse(getattr(record, spec.key))
             except ValueError as error:
-                errors.append(issue(period, str(error), row=row_number, field=field_labels[key]))
+                errors.append(issue(period, str(error), row=row_number, field=field_labels[spec.key]))
         if len(errors) >= MAX_ERRORS:
             break
-        if len(parsed) == 3:
-            rows.append(ProductRow(record.asin, record.title, record.parent_asin.upper(), **parsed))
+        if len(parsed) == len(template.metrics):
+            rows.append(ProductRow(record.asin, record.title, record.parent_asin.upper(), parsed))
     if errors:
         raise ReportValidationError(errors)
-    for key in ("sales_cents", "units", "sessions"):
-        if sum(getattr(row, key) for row in rows) > MAX_INTEGER:
-            errors.append(issue(period, "列合计过大，请检查导出数据。", field=field_labels[key]))
+    for spec in template.metrics:
+        if sum(row.metrics.get(spec.key, 0) for row in rows) > MAX_INTEGER:
+            errors.append(issue(period, "列合计过大，请检查导出数据。", field=field_labels[spec.key]))
     if errors:
         raise ReportValidationError(errors)
     filename = PureWindowsPath(source.filename).name or f"{period}.csv"
@@ -230,11 +298,14 @@ def parse_report(
     current_input: PeriodInput,
     previous_input: PeriodInput,
     *,
-    site: str,
-    currency: str,
+    site: str | None = None,
+    currency: str | None = None,
     is_demo: bool = False,
     template: ReportTemplate = AMAZON_US,
 ) -> Report:
+    _check_template(template)
+    site = template.site if site is None else site
+    currency = template.currency if currency is None else currency
     errors = []
     if site != template.site or currency != template.currency:
         errors.append(issue("both", "此模板仅接受亚马逊美国站 USD 报表。", field="站点与币种"))
@@ -264,17 +335,17 @@ def parse_report(
     if current_asins != previous_asins:
         warnings.append(f"仅本期出现 {len(current_asins - previous_asins)} 个商品，仅上期出现 {len(previous_asins - current_asins)} 个商品。缺少的一期在加总时按 0 处理。")
     for label, period in (("本期", current), ("上期", previous)):
-        zero_sessions = sum(row.sessions == 0 for row in period.rows)
+        zero_sessions = sum(row.metrics.get("sessions", 0) == 0 for row in period.rows)
         if zero_sessions:
             warnings.append(f"{label}有 {zero_sessions} 个商品会话数为 0，其单位会话销量比显示为无值。")
     return Report(template.key, site, currency, is_demo, current, previous, fields, warnings)
 
 
-def demo_report() -> Report:
+def demo_report(template: ReportTemplate = AMAZON_US) -> Report:
     directory = Path(__file__).resolve().parent.parent / "samples"
     current, previous = directory / "amazon-us-current.csv", directory / "amazon-us-previous.csv"
     return parse_report(
         PeriodInput(date(2026, 11, 23), date(2026, 11, 29), current.name, current.read_bytes()),
         PeriodInput(date(2026, 11, 16), date(2026, 11, 22), previous.name, previous.read_bytes()),
-        site="US", currency="USD", is_demo=True,
+        is_demo=True, template=template,
     )

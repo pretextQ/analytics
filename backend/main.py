@@ -14,10 +14,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from .analysis import DEFAULT_CONFIG, dashboard_view
+from .analysis import default_config, dashboard_view
 from .models import Report
 from .reports import (
-    AMAZON_US, MAX_FILE_BYTES, PeriodInput, ReportValidationError, demo_report, issue, parse_report,
+    MAX_FILE_BYTES, TEMPLATES, PeriodInput, ReportTemplate, ReportValidationError,
+    UnknownTemplateError, demo_report, issue, parse_report, template_for,
 )
 from .storage import DashboardStore
 
@@ -55,7 +56,7 @@ class PreviewCache:
 
 class ChartConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    explore_metric: Literal["sales", "units"] | None = None
+    explore_metric: str | None = Field(default=None, max_length=64)
     explore_chart: Literal["bar", "pie"] | None = None
 
 
@@ -98,12 +99,23 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
     storage = store if store is not None else DashboardStore()
     previews = PreviewCache()
 
-    def show_preview(report: Report) -> dict:
-        return {"preview_id": previews.add(report), **dashboard_view(report, AMAZON_US.name, DEFAULT_CONFIG)}
+    def show_preview(report: Report, template: ReportTemplate) -> dict:
+        return {
+            "preview_id": previews.add(report),
+            "template_key": template.key,
+            **dashboard_view(report, template.name, default_config(template), template),
+        }
 
     @app.exception_handler(ReportValidationError)
     async def report_error(_request: Request, error: ReportValidationError) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": {"message": str(error), "errors": error.errors}})
+
+    @app.exception_handler(UnknownTemplateError)
+    async def template_error(_request: Request, error: UnknownTemplateError) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": {
+            "message": "请选择支持的报表模板。",
+            "errors": [issue("both", f"未知模板 {error.key}。", field="报表模板")],
+        }})
 
     @app.exception_handler(RequestValidationError)
     async def input_error(_request: Request, error: RequestValidationError) -> JSONResponse:
@@ -146,20 +158,46 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
         current_end: Annotated[str, Form()],
         previous_start: Annotated[str, Form()],
         previous_end: Annotated[str, Form()],
-        site: Annotated[str, Form()] = "US",
-        currency: Annotated[str, Form()] = "USD",
+        template: Annotated[str, Form()] = next(iter(TEMPLATES)),
+        site: Annotated[str | None, Form()] = None,
+        currency: Annotated[str | None, Form()] = None,
     ) -> dict:
+        chosen = template_for(template.strip().lower())
         now_start, now_end, before_start, before_end = _period_dates(current_start, current_end, previous_start, previous_end)
         report = parse_report(
             PeriodInput(now_start, now_end, file_current.filename or "", file_current.file.read(MAX_FILE_BYTES + 1)),
             PeriodInput(before_start, before_end, file_previous.filename or "", file_previous.file.read(MAX_FILE_BYTES + 1)),
-            site=site.strip().upper(), currency=currency.strip().upper(),
+            site=site.strip().upper() if site else None,
+            currency=currency.strip().upper() if currency else None,
+            template=chosen,
         )
-        return show_preview(report)
+        return show_preview(report, chosen)
 
     @app.post("/api/preview/demo")
-    def load_demo() -> dict:
-        return show_preview(demo_report())
+    def load_demo(template: str = next(iter(TEMPLATES))) -> dict:
+        chosen = template_for(template.strip().lower())
+        return show_preview(demo_report(chosen), chosen)
+
+    @app.get("/api/templates")
+    def list_templates() -> dict:
+        return {"templates": [
+            {
+                "key": item.key, "name": item.name, "site": item.site, "currency": item.currency,
+                "metrics": [
+                    {"key": spec.key, "label": spec.label, "kind": spec.kind, "ratio": False}
+                    for spec in item.metrics
+                ] + [
+                    {"key": spec.key, "label": spec.label, "kind": "ratio", "ratio": True}
+                    for spec in item.ratios
+                ],
+                "fields": [
+                    {"key": field.key, "label": field.label, "required": field.required,
+                     "header": field.aliases[0]}
+                    for field in item.fields
+                ],
+            }
+            for item in TEMPLATES.values()
+        ]}
 
     @app.get("/api/dashboards")
     def list_dashboards() -> dict:
@@ -180,14 +218,25 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
             if existing is not None:
                 return existing
             raise _error(404, "预览已过期，请重新导入或载入模拟数据。")
-        config = {**DEFAULT_CONFIG, **payload.config.model_dump(exclude_none=True)}
-        dashboard = storage.save(payload.preview_id, report, payload.name or AMAZON_US.name, config)
+        template = template_for(report.template)
+        config = {**default_config(template), **payload.config.model_dump(exclude_none=True)}
+        dashboard = storage.save(payload.preview_id, report, payload.name or template.name, config)
         previews.discard(payload.preview_id)
         return dashboard
 
+    def _check_metric(values: dict, template: ReportTemplate) -> dict:
+        metric = values.get("explore_metric")
+        if metric is not None and metric not in template.metric_keys:
+            raise ReportValidationError([issue("both", "请选择该模板支持的探索指标。", field="探索指标")])
+        return values
+
     @app.patch("/api/dashboards/{dashboard_id}/config")
     def update_config(dashboard_id: str, config: ChartConfig) -> dict:
-        dashboard = storage.update(dashboard_id, updates=config.model_dump(exclude_none=True))
+        current = storage.get(dashboard_id)
+        if current is None:
+            raise _error(404, "找不到所选看板。")
+        values = _check_metric(config.model_dump(exclude_none=True), template_for(current["template"]))
+        dashboard = storage.update(dashboard_id, updates=values)
         if dashboard is None:
             raise _error(404, "找不到所选看板。")
         return dashboard
@@ -196,7 +245,12 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
     def update_dashboard(dashboard_id: str, payload: DashboardUpdate) -> dict:
         values = payload.model_dump(exclude_none=True, mode="python")
         name = values.pop("name", None)
-        dashboard = storage.update(dashboard_id, name=name, updates=values)
+        if values:
+            current = storage.get(dashboard_id)
+            if current is None:
+                raise _error(404, "找不到所选看板。")
+            values = _check_metric(values, template_for(current["template"]))
+        dashboard = storage.update(dashboard_id, name=name, updates=values or None)
         if dashboard is None:
             raise _error(404, "找不到所选看板。")
         return dashboard

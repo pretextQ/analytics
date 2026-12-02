@@ -2,7 +2,7 @@ import { useId, useState } from 'react'
 import type { DragEvent, FormEvent } from 'react'
 import { ApiError, api } from './api'
 import type { Dashboard, DatePeriod, PeriodKey, Preview } from './api'
-import { metrics, metricText, periodText } from './format'
+import { metricText, periodText } from './format'
 
 type Entry = DatePeriod & { file: File | null }
 const periodLabels = { previous: '对照期', current: '本期' }
@@ -157,10 +157,10 @@ export function ImportFlow({ onSave }: { onSave: (report: Dashboard) => void }) 
           <table>
             <thead><tr><th scope="col">指标</th><th scope="col" className="number">对照期</th>
               <th scope="col" className="number">本期</th></tr></thead>
-            <tbody>{metrics.map(({ key, label }) => <tr key={key}>
-              <th scope="row">{label}</th>
-              <td className="number">{metricText(key, preview.analysis.totals.previous[key])}</td>
-              <td className="number">{metricText(key, preview.analysis.totals.current[key])}</td>
+            <tbody>{preview.metrics.map(spec => <tr key={spec.key}>
+              <th scope="row">{spec.label}</th>
+              <td className="number">{metricText(spec, preview.analysis.totals.previous[spec.key])}</td>
+              <td className="number">{metricText(spec, preview.analysis.totals.current[spec.key])}</td>
             </tr>)}</tbody>
           </table>
         </div>

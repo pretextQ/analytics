@@ -1,8 +1,8 @@
 import { useId } from 'react'
 import type { ReactNode } from 'react'
-import type { ChartConfig, Comparison, Dashboard, DashboardConfig, Product } from './api'
+import type { ChartConfig, Comparison, Dashboard, DashboardConfig, MetricSpec, Product } from './api'
 import { ChangeChart, CompareChart, CompositionChart } from './Charts'
-import { changeTone, metrics, metricText, periodText, presenceText, productName, ratioText, relativeText, signedText } from './format'
+import { changeTone, metricText, periodText, presenceText, productName, ratioText, relativeText, signedText, specOf } from './format'
 
 type ReportProps = { report: Dashboard; onProduct: (asin: string) => void }
 
@@ -14,30 +14,37 @@ export function ReportPills({ report }: { report: Dashboard }) {
   </div>
 }
 
-function MetricCards({ comparison, config }: { comparison: Comparison; config: DashboardConfig }) {
+function MetricCards({ comparison, config, specs }: {
+  comparison: Comparison
+  config: DashboardConfig
+  specs: MetricSpec[]
+}) {
   return <div className="metric-grid">
-    {metrics.map(({ key, label, definition }) => {
-      const change = comparison.changes[key]
-      return <section className="card metric-card" key={key} title={config.metric_definitions[definition]}>
-        <h2>{key === 'sales_cents' ? '本期销售额' : label}</h2>
-        <p className="metric-value">{metricText(key, comparison.current[key])}</p>
+    {specs.map(spec => {
+      const change = comparison.changes[spec.key]
+      return <section className="card metric-card" key={spec.key} title={config.metric_definitions[spec.key]}>
+        <h2>{spec.ratio ? spec.label : '本期' + spec.label}</h2>
+        <p className="metric-value">{metricText(spec, comparison.current[spec.key])}</p>
         <div className="metric-comparison">
-          <span className={'delta ' + changeTone(change)}>{key === 'conversion' ? signedText(key, change.absolute) : relativeText(change)}</span>
-          <span>对照期 {metricText(key, comparison.previous[key])}</span>
+          <span className={'delta ' + changeTone(change)}>{spec.ratio ? signedText(spec, change.absolute) : relativeText(change)}</span>
+          <span>对照期 {metricText(spec, comparison.previous[spec.key])}</span>
         </div>
       </section>
     })}
   </div>
 }
 
-function ProductTable({ products, onProduct }: { products: Product[]; onProduct: ReportProps['onProduct'] }) {
+function ProductTable({ products, onProduct, specs }: { products: Product[]; onProduct: ReportProps['onProduct']; specs: MetricSpec[] }) {
+  const primary = specs[0]
+  const secondary = specs.slice(1)
   return <div className="table-wrap">
     <table>
       <thead><tr>
         <th scope="col">商品</th><th scope="col">周期覆盖</th>
-        <th scope="col" className="number">对照期销售额</th><th scope="col" className="number">本期销售额</th>
-        <th scope="col" className="number">销售额变化</th><th scope="col" className="number">本期订购件数</th>
-        <th scope="col" className="number">本期访问会话</th><th scope="col" className="number">本期单位会话销量比</th>
+        <th scope="col" className="number">对照期{primary?.label}</th>
+        <th scope="col" className="number">本期{primary?.label}</th>
+        <th scope="col" className="number">{primary?.label}变化</th>
+        {secondary.map(spec => <th scope="col" className="number" key={spec.key}>本期{spec.label}</th>)}
       </tr></thead>
       <tbody>{products.map(product => <tr key={product.asin}>
         <th scope="row">
@@ -45,25 +52,25 @@ function ProductTable({ products, onProduct }: { products: Product[]; onProduct:
           <small>{product.asin}</small>
         </th>
         <td><span className={'chip ' + (product.presence === 'both' ? '' : 'subtle-warn')}>{presenceText[product.presence]}</span></td>
-        <td className="number">{metricText('sales_cents', product.previous.sales_cents)}</td>
-        <td className="number">{metricText('sales_cents', product.current.sales_cents)}</td>
-        <td className={'number ' + changeTone(product.changes.sales_cents)}>{signedText('sales_cents', product.changes.sales_cents.absolute)}
-          <small>{relativeText(product.changes.sales_cents)}</small></td>
-        <td className="number">{metricText('units', product.current.units)}</td>
-        <td className="number">{metricText('sessions', product.current.sessions)}</td>
-        <td className="number">{metricText('conversion', product.current.conversion)}</td>
+        <td className="number">{primary && metricText(primary, product.previous[primary.key])}</td>
+        <td className="number">{primary && metricText(primary, product.current[primary.key])}</td>
+        <td className={'number ' + (primary ? changeTone(product.changes[primary.key]) : '')}>
+          {primary && signedText(primary, product.changes[primary.key].absolute)}
+          <small>{primary && relativeText(product.changes[primary.key])}</small></td>
+        {secondary.map(spec => <td className="number" key={spec.key}>{metricText(spec, product.current[spec.key])}</td>)}
       </tr>)}</tbody>
     </table>
   </div>
 }
 
-function ExploreTable({ products, metric, onProduct }: {
+function ExploreTable({ products, metric, onProduct, spec }: {
   products: Product[]
-  metric: ChartConfig['explore_metric']
+  metric: string
   onProduct: ReportProps['onProduct']
+  spec: MetricSpec | undefined
 }) {
-  const key = metric === 'sales' ? 'sales_cents' : 'units'
-  const ordered = [...products].sort((a, b) => b.current[key] - a.current[key])
+  const key = metric
+  const ordered = [...products].sort((a, b) => (b.current[key] ?? 0) - (a.current[key] ?? 0))
   return <div className="table-wrap">
     <table>
       <thead><tr><th scope="col">商品</th><th scope="col">周期覆盖</th><th scope="col" className="number">对照期</th>
@@ -73,19 +80,23 @@ function ExploreTable({ products, metric, onProduct }: {
         <th scope="row"><button className="text-link product-link" onClick={() => onProduct(product.asin)}>{productName(product)}</button>
           <small>{product.asin}</small></th>
         <td>{presenceText[product.presence]}</td>
-        <td className="number">{metricText(key, product.previous[key])}</td>
-        <td className="number">{metricText(key, product.current[key])}</td>
-        <td className={'number ' + changeTone(product.changes[key])}>{signedText(key, product.changes[key].absolute)}</td>
+        <td className="number">{metricText(spec, product.previous[key])}</td>
+        <td className="number">{metricText(spec, product.current[key])}</td>
+        <td className={'number ' + changeTone(product.changes[key])}>{signedText(spec, product.changes[key].absolute)}</td>
         <td className="number">{relativeText(product.changes[key])}</td>
       </tr>)}</tbody>
     </table>
   </div>
 }
 
-function Findings({ declines, onProduct }: { declines: Product[]; onProduct: ReportProps['onProduct'] }) {
+function Findings({ declines, onProduct, spec }: {
+  declines: Product[]
+  onProduct: ReportProps['onProduct']
+  spec: MetricSpec | undefined
+}) {
   const largest = declines.slice(0, 2)
   const lead = largest[0]
-  const loss = (p: Product) => Math.abs(p.changes.sales_cents.absolute ?? 0)
+  const loss = (p: Product) => spec ? Math.abs(p.changes[spec.key].absolute ?? 0) : 0
   const totalLoss = declines.reduce((sum, product) => sum + loss(product), 0)
   const largestLoss = largest.reduce((sum, product) => sum + loss(product), 0)
 
@@ -94,11 +105,11 @@ function Findings({ declines, onProduct }: { declines: Product[]; onProduct: Rep
       <p className="section-kicker">下滑归纳</p>
       <h2>{lead && totalLoss > 0
         ? '前 ' + largest.length + ' 件商品贡献了 ' + ratioText(largestLoss / totalLoss) + ' 的下滑'
-        : '本期没有销售额下滑的商品'}</h2>
-      {lead && <><p>销售额下降商品合计减少 {metricText('sales_cents', totalLoss)}。</p>
+        : '本期没有' + (spec?.label ?? '指标') + '下滑的商品'}</h2>
+      {lead && <><p>{spec?.label}下降商品合计减少 {metricText(spec, totalLoss)}。</p>
         <ul className="loss-list">{largest.map(product => <li key={product.asin}>
           <button className="text-link" onClick={() => onProduct(product.asin)}>{productName(product)}</button>
-          <b className="down">{signedText('sales_cents', product.changes.sales_cents.absolute)}</b>
+          <b className="down">{signedText(spec, product.changes[spec!.key].absolute)}</b>
         </li>)}</ul></>}
     </section>
     <section className="card">
@@ -120,9 +131,10 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
   notice?: ReactNode
 }) {
   const nameId = useId()
+  const primary = report.metrics[0]
   return <>
     <header className="page-title">
-      <div><h1>{report.name}</h1><p>对比两期销售、流量和转化表现。</p></div>
+      <div><h1>{report.name}</h1><p>对比两期{primary?.label ?? '指标'}及其构成。</p></div>
       <div className="title-actions">{savedSelector}{importLink}</div>
     </header>
     <section className="card name-card">
@@ -138,21 +150,21 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
     </section>
     {notice}
     <ReportPills report={report} />
-    <MetricCards comparison={report.analysis.totals} config={report.config} />
+    <MetricCards comparison={report.analysis.totals} config={report.config} specs={report.metrics} />
     <div className="overview-grid">
       <section className="card chart-card">
-        <h2>销售额变化</h2><p>按子 ASIN 查看两期销售额差额，最多显示变化最大的 8 件商品。</p>
-        <ChangeChart products={report.analysis.products} onProduct={onProduct} />
+        <h2>{primary?.label}变化</h2><p>按子 ASIN 查看两期{primary?.label}差额，最多显示变化最大的 8 件商品。</p>
+        <ChangeChart products={report.analysis.products} metric={primary?.key ?? 'sales_cents'} onProduct={onProduct} />
       </section>
       <section className="card chart-card">
-        <h2>本期销售额构成</h2><p>按商品查看本期销售额占比。</p>
-        <CompositionChart products={report.analysis.products} metric="sales" onProduct={onProduct} />
+        <h2>本期{primary?.label}构成</h2><p>按商品查看本期{primary?.label}占比。</p>
+        <CompositionChart products={report.analysis.products} metric={primary?.key ?? 'sales_cents'} onProduct={onProduct} />
       </section>
     </div>
-    <Findings declines={report.analysis.declines} onProduct={onProduct} />
+    <Findings declines={report.analysis.declines} onProduct={onProduct} spec={primary} />
     <section className="card">
       <h2>商品明细</h2><p>按子 ASIN 对齐，共 {report.analysis.products.length} 件商品。选择商品查看两期完整指标。</p>
-      <ProductTable products={report.analysis.products} onProduct={onProduct} />
+      <ProductTable products={report.analysis.products} onProduct={onProduct} specs={report.metrics} />
     </section>
   </>
 }
@@ -166,7 +178,7 @@ export function ProductDetail({ report, product, backLink }: { report: Dashboard
       {backLink}
     </header>
     <ReportPills report={report} />
-    <MetricCards comparison={product} config={report.config} />
+    <MetricCards comparison={product} config={report.config} specs={report.metrics} />
     <div className="overview-grid">
       <section className="card">
         <h2>两期指标对比</h2>
@@ -174,15 +186,15 @@ export function ProductDetail({ report, product, backLink }: { report: Dashboard
           <table>
             <thead><tr><th scope="col">指标</th><th scope="col" className="number">对照期</th>
               <th scope="col" className="number">本期</th><th scope="col" className="number">变化</th></tr></thead>
-            <tbody>{metrics.map(({ key, label }) => <tr key={key}>
-              <th scope="row">{label}</th>
-              <td className="number">{metricText(key, product.previous[key])}</td>
-              <td className="number">{metricText(key, product.current[key])}</td>
-              <td className={'number ' + changeTone(product.changes[key])}>{signedText(key, product.changes[key].absolute)}</td>
+            <tbody>{report.metrics.map(spec => <tr key={spec.key}>
+              <th scope="row">{spec.label}</th>
+              <td className="number">{metricText(spec, product.previous[spec.key])}</td>
+              <td className="number">{metricText(spec, product.current[spec.key])}</td>
+              <td className={'number ' + changeTone(product.changes[spec.key])}>{signedText(spec, product.changes[spec.key].absolute)}</td>
             </tr>)}</tbody>
           </table>
         </div>
-        <p className="table-note">单位会话销量比 = 订购件数 ÷ 会话数。会话为 0 时显示 “—”。</p>
+        <p className="table-note">{report.metrics.filter(spec => spec.ratio).map(spec => report.config.metric_definitions[spec.key]).join(' ')}</p>
       </section>
       <section className="card">
         <h2>下一步核查</h2>
@@ -214,7 +226,9 @@ export function Explore({ report, onProduct, onConfig, busy, notice }: ReportPro
 }) {
   const metric = report.config.explore_metric
   const chart = report.config.explore_chart
-  const label = metric === 'sales' ? '销售额' : '订购件数'
+  const spec = specOf(report.metrics, metric)
+  const label = spec?.label ?? metric
+  const choices = report.metrics.filter(item => !item.ratio)
   return <>
     <header className="page-title"><div><h1>数据探索</h1>
       <p>按商品分组，切换指标和图表查看同一份报表。</p></div></header>
@@ -239,10 +253,8 @@ export function Explore({ report, onProduct, onConfig, busy, notice }: ReportPro
         <h2>图表配置</h2>
         <h3>指标</h3>
         <div className="segmented metric-selector" aria-label="探索指标">
-          <button disabled={busy} aria-pressed={metric === 'sales'}
-            onClick={() => onConfig({ explore_metric: 'sales', explore_chart: chart })}>销售额</button>
-          <button disabled={busy} aria-pressed={metric === 'units'}
-            onClick={() => onConfig({ explore_metric: 'units', explore_chart: chart })}>订购件数</button>
+          {choices.map(item => <button key={item.key} disabled={busy} aria-pressed={metric === item.key}
+            onClick={() => onConfig({ explore_metric: item.key, explore_chart: chart })}>{item.label}</button>)}
         </div>
         <dl className="explore-facts">
           <div><dt>分组字段</dt><dd>商品 / 子 ASIN</dd></div>
@@ -252,7 +264,7 @@ export function Explore({ report, onProduct, onConfig, busy, notice }: ReportPro
       </section>
     </div>
     <section className="card"><h2>商品数据</h2><p>按商品分组 · {label} · 共 {report.analysis.products.length} 件商品</p>
-      <ExploreTable products={report.analysis.products} metric={metric} onProduct={onProduct} />
+      <ExploreTable products={report.analysis.products} metric={metric} onProduct={onProduct} spec={spec} />
     </section>
   </>
 }

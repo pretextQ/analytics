@@ -2,29 +2,28 @@ from datetime import date
 from unittest import TestCase
 
 from backend.analysis import analyze
-from backend.models import Period, ProductRow, Report
+from backend.models import MetricSpec, Period, ProductRow, RatioSpec, Report
+from backend.reports import AMAZON_US, Diagnostics, Field, ReportTemplate, _check_template
+
+
+def row(asin, title, sales, units, sessions, parent=""):
+    return ProductRow(asin, title, parent, {"sales_cents": sales, "units": units, "sessions": sessions})
 
 
 class AnalysisTests(TestCase):
     def setUp(self):
         self.current = Period(
             date(2026, 11, 23), date(2026, 11, 29), "current.csv",
-            [
-                ProductRow("A", "商品 A", "", 8500, 9, 80),
-                ProductRow("B", "商品 B", "", 3200, 3, 0),
-            ],
+            [row("A", "商品 A", 8500, 9, 80), row("B", "商品 B", 3200, 3, 0)],
         )
         self.previous = Period(
             date(2026, 11, 16), date(2026, 11, 22), "previous.csv",
-            [
-                ProductRow("C", "商品 C", "", 1000, 1, 5),
-                ProductRow("A", "商品 A 原名", "", 10000, 10, 100),
-            ],
+            [row("C", "商品 C", 1000, 1, 5), row("A", "商品 A 原名", 10000, 10, 100)],
         )
 
-    def report(self, current=None):
+    def report(self, current=None, template=AMAZON_US):
         return Report(
-            "amazon-us-sales-traffic-v1", "US", "USD", False,
+            template.key, "US", "USD", False,
             current or self.current, self.previous, {}, [],
         )
 
@@ -55,8 +54,52 @@ class AnalysisTests(TestCase):
     def test_overall_conversion_is_undefined_without_sessions(self):
         current = Period(
             self.current.start, self.current.end, "current.csv",
-            [ProductRow("A", "商品 A", "", 1500, 5, 0)],
+            [row("A", "商品 A", 1500, 5, 0)],
         )
         totals = analyze(self.report(current))["totals"]
         self.assertIsNone(totals["current"]["conversion"])
         self.assertEqual(totals["changes"]["conversion"], {"absolute": None, "relative": None})
+
+    def test_second_template_needs_no_analysis_changes(self):
+        """A template with different metrics must flow through the same pipeline."""
+
+        tickets = ReportTemplate(
+            key="support-weekly-v1",
+            name="客服周报",
+            site="US",
+            currency="USD",
+            fields=(),
+            metrics=(
+                MetricSpec("tickets", "工单数", "count", "本期新建工单数。"),
+                MetricSpec("handled", "处理量", "count", "本期已处理工单数。"),
+            ),
+            ratios=(RatioSpec("handle_rate", "处理率", "handled", "tickets", "处理量 ÷ 工单数。"),),
+            diagnostics=Diagnostics("tickets", "tickets", "handle_rate", "handled", "tickets"),
+        )
+        current = Period(
+            self.current.start, self.current.end, "c.csv",
+            [ProductRow("A", "主题 A", "", {"tickets": 40, "handled": 30})],
+        )
+        previous = Period(
+            self.previous.start, self.previous.end, "p.csv",
+            [ProductRow("A", "主题 A", "", {"tickets": 20, "handled": 20})],
+        )
+        report = Report(tickets.key, "US", "USD", False, current, previous, {}, [])
+        result = analyze(report, template=tickets)
+        self.assertEqual(result["primary_metric"], "tickets")
+        self.assertEqual(result["totals"]["current"], {"tickets": 40, "handled": 30, "handle_rate": 0.75})
+        self.assertEqual(result["totals"]["previous"]["handle_rate"], 1.0)
+        self.assertEqual(result["totals"]["changes"]["tickets"]["absolute"], 20)
+        self.assertEqual(result["declines"], [])
+
+    def test_template_diagnostics_must_reference_known_metrics(self):
+        broken = ReportTemplate(
+            key="broken-v1", name="坏模板", site="US", currency="USD",
+            fields=(Field("a", "A", True, ("a",)),),
+            metrics=(MetricSpec("a", "A", "count"),),
+            ratios=(),
+            diagnostics=Diagnostics("missing", "a", "ratio", "a", "a"),
+        )
+        with self.assertRaises(ValueError) as error:
+            _check_template(broken)
+        self.assertIn("missing", str(error.exception))
