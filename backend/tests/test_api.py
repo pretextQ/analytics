@@ -391,3 +391,140 @@ class ReportApiTests(TestCase):
         self.assertEqual(demo["analysis"]["totals"]["current"]["sales_cents"], 539916)
         self.assertEqual(demo["analysis"]["totals"]["previous"]["sales_cents"], 645109)
         self.assertTrue(demo["warnings"])
+
+    def test_daily_products_reconcile_with_period_totals(self):
+        """Every per-entity value must add up to the period total.
+
+        Daily templates used to key a dict by entity, so the per-entity view
+        silently kept only the last day while the totals summed every row.
+        """
+
+        daily = self.client.post("/api/preview/demo?template=amazon-us-daily-v1").json()["analysis"]
+        for key in ("sales_cents", "units", "sessions"):
+            with self.subTest(metric=key):
+                self.assertEqual(
+                    sum(product["current"][key] for product in daily["products"]),
+                    daily["totals"]["current"][key],
+                )
+                self.assertEqual(
+                    sum(product["previous"][key] for product in daily["products"]),
+                    daily["totals"]["previous"][key],
+                )
+        self.assertEqual(daily["totals"]["current"]["sales_cents"], 368007)
+
+    def test_daily_trend_exposes_both_periods(self):
+        daily = self.client.post("/api/preview/demo?template=amazon-us-daily-v1").json()["analysis"]
+        timeseries = daily["timeseries"]
+        self.assertEqual(len(timeseries["days"]), 7)
+        self.assertEqual(len(timeseries["previous"]["days"]), 7)
+        self.assertEqual(
+            sum(timeseries["series"]["sales_cents"]), daily["totals"]["current"]["sales_cents"],
+        )
+
+    def test_blank_date_cell_is_rejected_not_dropped(self):
+        header = "Date,(Child) ASIN,Title,Sessions - Total,Units Ordered,Ordered Product Sales\n"
+        previous = header + "2026-11-16,B0TEST0002,B,10,1,$1\n"
+        for label, body in (
+            ("single", ",B0TEST0001,A,10,1,$1\n2026-11-24,B0TEST0001,A,10,1,$1\n"),
+            ("duplicate", ",B0TEST0001,A,10,1,$1\n,B0TEST0001,A,10,1,$1\n"),
+        ):
+            with self.subTest(case=label):
+                response = self.client.post(
+                    "/api/preview",
+                    data={**DATES, "template": "amazon-us-daily-v1"},
+                    files={
+                        "file_current": ("c.csv", (header + body).encode(), "text/csv"),
+                        "file_previous": ("p.csv", previous.encode(), "text/csv"),
+                    },
+                )
+                self.assertEqual(response.status_code, 422, response.text)
+                errors = response.json()["detail"]["errors"]
+                self.assertTrue(all(error["field"] == "日期" for error in errors))
+                self.assertEqual([error["row"] for error in errors], [2] if label == "single" else [2, 3])
+
+    def test_stale_rules_version_recomputes_instead_of_failing(self):
+        import json
+        import duckdb
+
+        preview = self.client.post("/api/preview/demo").json()
+        saved = self.client.post(
+            "/api/dashboards", json={"preview_id": preview["preview_id"], "name": "旧规则"},
+        ).json()
+        with duckdb.connect(str(self.database)) as connection:
+            config = json.loads(connection.execute(
+                "SELECT config FROM dashboards WHERE id = ?", [saved["id"]],
+            ).fetchone()[0])
+            config["rules_version"] = "amazon-us-v0-old"
+            connection.execute(
+                "UPDATE dashboards SET config = ? WHERE id = ?", [json.dumps(config), saved["id"]],
+            )
+        response = self.client.get(f"/api/dashboards/{saved['id']}")
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        from backend.analysis import RULES_VERSION
+
+        self.assertEqual(body["config"]["rules_version"], RULES_VERSION)
+        self.assertEqual(body["analysis"]["totals"]["current"]["sales_cents"], 539916)
+
+    def test_inventory_totals_use_the_latest_snapshot(self):
+        inventory = self.client.post(
+            "/api/preview/demo?template=amazon-us-inventory-v1",
+        ).json()["analysis"]
+        self.assertEqual(
+            sum(product["current"]["available"] for product in inventory["products"]),
+            inventory["totals"]["current"]["available"],
+        )
+        # 7 daily snapshots must not be added together: 1430 is the last day.
+        self.assertEqual(inventory["totals"]["current"]["available"], 1430)
+
+    def test_link_returns_the_stored_orientation(self):
+        def save(template, name):
+            preview = self.client.post(f"/api/preview/demo?template={template}").json()
+            return self.client.post(
+                "/api/dashboards", json={"preview_id": preview["preview_id"], "name": name},
+            ).json()
+
+        sales = save("amazon-us-daily-v1", "销售")
+        stock = save("amazon-us-inventory-v1", "库存")
+        forward = self.client.post(
+            f"/api/dashboards/{stock['id']}/links", json={"dashboard_id": sales["id"]},
+        ).json()
+        backward = self.client.post(
+            f"/api/dashboards/{sales['id']}/links", json={"dashboard_id": stock["id"]},
+        ).json()
+        self.assertEqual(forward["id"], backward["id"])
+        self.assertEqual(
+            (forward["left_id"], forward["right_id"]),
+            (backward["left_id"], backward["right_id"]),
+        )
+
+    def test_repeated_save_applies_the_new_name(self):
+        preview = self.client.post("/api/preview/demo").json()
+        first = self.client.post(
+            "/api/dashboards", json={"preview_id": preview["preview_id"], "name": "第一次"},
+        ).json()
+        second = self.client.post(
+            "/api/dashboards", json={"preview_id": preview["preview_id"], "name": "第二次改名"},
+        ).json()
+        self.assertEqual(first["id"], second["id"])
+        self.assertEqual(second["name"], "第二次改名")
+
+    def test_row_limit_message_counts_rows_not_products(self):
+        header = "Date,(Child) ASIN,Title,Sessions - Total,Units Ordered,Ordered Product Sales\n"
+        body = "".join(f"2026-11-24,B0TEST{i:04d},A,10,1,$1\n" for i in range(20_001))
+        response = self.client.post(
+            "/api/preview",
+            data={**DATES, "template": "amazon-us-daily-v1"},
+            files={
+                "file_current": ("c.csv", (header + body).encode(), "text/csv"),
+                "file_previous": (
+                    "p.csv", (header + "2026-11-16,B0TEST0001,A,10,1,$1\n").encode(), "text/csv",
+                ),
+            },
+        )
+        self.assertEqual(response.status_code, 422, response.text)
+        message = response.json()["detail"]["errors"][0]["message"]
+        self.assertIn("行数据", message)
+        self.assertNotIn("商品", message)
+
+

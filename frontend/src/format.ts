@@ -44,5 +44,3 @@ export const presenceText: Record<Product['presence'], string> = {
 
 /** Pick the spec for a metric key, falling back to a plain count. */
 export const specOf = (specs: MetricSpec[], key: string) => specs.find(spec => spec.key === key)
-
-export const exploreSpecs = (specs: MetricSpec[]) => specs.filter(spec => !spec.ratio)

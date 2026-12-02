@@ -34,13 +34,18 @@ function MetricCards({ comparison, config, specs }: {
   </div>
 }
 
-function ProductTable({ products, onProduct, specs }: { products: Product[]; onProduct: ReportProps['onProduct']; specs: MetricSpec[] }) {
+function ProductTable({ products, onProduct, specs, entityLabel }: {
+  products: Product[]
+  onProduct: ReportProps['onProduct']
+  specs: MetricSpec[]
+  entityLabel: string
+}) {
   const primary = specs[0]
   const secondary = specs.slice(1)
   return <div className="table-wrap">
     <table>
       <thead><tr>
-        <th scope="col">商品</th><th scope="col">周期覆盖</th>
+        <th scope="col">{entityLabel}</th><th scope="col">周期覆盖</th>
         <th scope="col" className="number">对照期{primary?.label}</th>
         <th scope="col" className="number">本期{primary?.label}</th>
         <th scope="col" className="number">{primary?.label}变化</th>
@@ -63,17 +68,18 @@ function ProductTable({ products, onProduct, specs }: { products: Product[]; onP
   </div>
 }
 
-function ExploreTable({ products, metric, onProduct, spec }: {
+function ExploreTable({ products, metric, onProduct, spec, entityLabel }: {
   products: Product[]
   metric: string
   onProduct: ReportProps['onProduct']
   spec: MetricSpec | undefined
+  entityLabel: string
 }) {
   const key = metric
   const ordered = [...products].sort((a, b) => (b.current[key] ?? 0) - (a.current[key] ?? 0))
   return <div className="table-wrap">
     <table>
-      <thead><tr><th scope="col">商品</th><th scope="col">周期覆盖</th><th scope="col" className="number">对照期</th>
+      <thead><tr><th scope="col">{entityLabel}</th><th scope="col">周期覆盖</th><th scope="col" className="number">对照期</th>
         <th scope="col" className="number">本期</th><th scope="col" className="number">变化量</th>
         <th scope="col" className="number">变化率</th></tr></thead>
       <tbody>{ordered.map(product => <tr key={product.entity}>
@@ -89,9 +95,10 @@ function ExploreTable({ products, metric, onProduct, spec }: {
   </div>
 }
 
-function Findings({ declines, onProduct, spec }: {
+function Findings({ declines, onProduct, spec, entityLabel }: {
   declines: Product[]
   onProduct: ReportProps['onProduct']
+  entityLabel: string
   spec: MetricSpec | undefined
 }) {
   const largest = declines.slice(0, 2)
@@ -104,9 +111,9 @@ function Findings({ declines, onProduct, spec }: {
     <section className="card">
       <p className="section-kicker">下滑归纳</p>
       <h2>{lead && totalLoss > 0
-        ? '前 ' + largest.length + ' 件商品贡献了 ' + ratioText(largestLoss / totalLoss) + ' 的下滑'
-        : '本期没有' + (spec?.label ?? '指标') + '下滑的商品'}</h2>
-      {lead && <><p>{spec?.label}下降商品合计减少 {metricText(spec, totalLoss)}。</p>
+        ? '前 ' + largest.length + ' 个' + entityLabel + '贡献了 ' + ratioText(largestLoss / totalLoss) + ' 的下滑'
+        : '本期没有' + (spec?.label ?? '指标') + '下滑的' + entityLabel}</h2>
+      {lead && <><p>{spec?.label}下降的{entityLabel}合计减少 {metricText(spec, totalLoss)}。</p>
         <ul className="loss-list">{largest.map(product => <li key={product.entity}>
           <button className="text-link" onClick={() => onProduct(product.entity)}>{productName(product)}</button>
           <b className="down">{signedText(spec, product.changes[spec!.key].absolute)}</b>
@@ -114,11 +121,11 @@ function Findings({ declines, onProduct, spec }: {
     </section>
     <section className="card">
       <p className="section-kicker">下一步核查</p>
-      <h2>{lead ? '先查流量，还是先查转化？' : '查看商品两期指标'}</h2>
+      <h2>{lead ? '先查流量，还是先查转化？' : '查看' + entityLabel + '两期指标'}</h2>
       {lead && <>
         <p><b>可观察变化</b>　{lead.observations[0] || productName(lead) + ' 的销售额下降。'}</p>
         {lead.suggestions[0] && <p><b>待核查原因</b>　{lead.suggestions[0]}</p>}
-        <button className="text-link" onClick={() => onProduct(lead.entity)}>查看商品 →</button>
+        <button className="text-link" onClick={() => onProduct(lead.entity)}>查看{entityLabel} →</button>
       </>}
     </section>
   </div>
@@ -162,6 +169,12 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
       <p>本期 {report.analysis.timeseries.days.length} 天的{primary?.label}走势，数据来自按日导出的明细。</p>
       <TrendChart days={report.analysis.timeseries.days}
         values={report.analysis.timeseries.series[trendMetric] ?? []}
+        previous={report.analysis.timeseries.previous?.series[trendMetric]?.length
+          ? {
+            days: report.analysis.timeseries.previous.days,
+            values: report.analysis.timeseries.previous.series[trendMetric] ?? [],
+          }
+          : undefined}
         spec={specOf(report.metrics, trendMetric)} />
     </section>}
     <div className="overview-grid">
@@ -171,16 +184,18 @@ export function Overview({ report, onProduct, importLink, savedSelector, onRenam
           spec={primary} entityLabel={entityLabel} onProduct={onProduct} />
       </section>
       <section className="card chart-card">
-        <h2>本期{primary?.label}构成</h2><p>按商品查看本期{primary?.label}占比。</p>
+        <h2>本期{primary?.label}构成</h2><p>按{entityLabel}查看本期{primary?.label}占比。</p>
         <CompositionChart products={report.analysis.products} metric={primary?.key ?? 'sales_cents'}
           spec={primary} onProduct={onProduct} />
       </section>
     </div>
-    <Findings declines={report.analysis.declines} onProduct={onProduct} spec={primary} />
+    <Findings declines={report.analysis.declines} onProduct={onProduct}
+      spec={specOf(report.metrics, trendMetric)} entityLabel={entityLabel} />
     {linksPanel}
     <section className="card">
       <h2>{entityLabel} 明细</h2><p>按{entityLabel}对齐，共 {report.analysis.products.length} 个{entityLabel}。选择后查看两期完整指标。</p>
-      <ProductTable products={report.analysis.products} onProduct={onProduct} specs={report.metrics} />
+      <ProductTable products={report.analysis.products} onProduct={onProduct}
+        specs={report.metrics} entityLabel={entityLabel} />
     </section>
   </>
 }
@@ -227,7 +242,7 @@ export function ProductDetail({ report, product, backLink }: { report: Dashboard
     <section className="card">
       <h2>数据来源</h2>
       <dl className="checks">
-        <div><dt>报表</dt><dd>亚马逊美国站商品销售及流量报表{report.is_demo ? '（模拟）' : ''}</dd></div>
+        <div><dt>报表</dt><dd>{report.template_name}{report.is_demo ? '（模拟）' : ''}</dd></div>
         <div><dt>对照期</dt><dd>{report.periods.previous.filename}</dd></div>
         <div><dt>本期</dt><dd>{report.periods.current.filename}</dd></div>
       </dl>
@@ -308,7 +323,7 @@ export function Explore({ report, onProduct, onConfig, busy, notice }: ReportPro
   const choices = report.metrics.filter(item => !item.ratio)
   return <>
     <header className="page-title"><div><h1>数据探索</h1>
-      <p>按商品分组，切换指标和图表查看同一份报表。</p></div></header>
+      <p>按{report.entity.label}分组，切换指标和图表查看同一份报表。</p></div></header>
     <ReportPills report={report} />
     {notice}
     <div className="explore-grid">
@@ -325,7 +340,8 @@ export function Explore({ report, onProduct, onConfig, busy, notice }: ReportPro
         {chart === 'bar'
           ? <CompareChart products={report.analysis.products} metric={metric}
               spec={spec} entityLabel={report.entity.label} onProduct={onProduct} />
-          : <CompositionChart products={report.analysis.products} metric={metric} onProduct={onProduct} />}
+          : <CompositionChart products={report.analysis.products} metric={metric}
+              spec={specOf(report.metrics, metric)} onProduct={onProduct} />}
       </section>
       <section className="card">
         <h2>图表配置</h2>
@@ -336,13 +352,15 @@ export function Explore({ report, onProduct, onConfig, busy, notice }: ReportPro
         </div>
         <dl className="explore-facts">
           <div><dt>分组字段</dt><dd>{report.entity.label}</dd></div>
-          <div><dt>汇总方式</dt><dd>求和</dd></div>
+          <div><dt>汇总方式</dt><dd>{report.aggregation === 'last' ? '取期末快照' : '求和'}</dd></div>
           <div><dt>周期</dt><dd>{chart === 'bar' ? '本期与对照期' : '本期'}</dd></div>
         </dl>
       </section>
     </div>
-    <section className="card"><h2>商品数据</h2><p>按商品分组 · {label} · 共 {report.analysis.products.length} 件商品</p>
-      <ExploreTable products={report.analysis.products} metric={metric} onProduct={onProduct} spec={spec} />
+    <section className="card"><h2>{report.entity.label}数据</h2>
+      <p>按{report.entity.label}分组 · {label} · 共 {report.analysis.products.length} 个{report.entity.label}</p>
+      <ExploreTable products={report.analysis.products} metric={metric} onProduct={onProduct}
+        spec={spec} entityLabel={report.entity.label} />
     </section>
   </>
 }

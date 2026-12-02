@@ -211,12 +211,11 @@ export function DualAxisChart({ days, left, right, leftSpec, rightSpec, label }:
   return <Chart label={label} option={option} onProduct={() => {}} />
 }
 
-export function TrendChart({ days, values, spec, previous, onProduct }: {
+export function TrendChart({ days, values, spec, previous }: {
   days: string[]
   values: (number | null)[]
   spec?: MetricSpec
   previous?: { days: string[]; values: (number | null)[] }
-  onProduct?: ChartProps['onProduct']
 }) {
   const option = useMemo<EChartsOption>(() => {
     const series: EChartsOption['series'] = [{
@@ -244,5 +243,5 @@ export function TrendChart({ days, values, spec, previous, onProduct }: {
       series,
     }
   }, [days, values, spec, previous])
-  return <Chart label={'按日期的' + (spec?.label ?? '指标') + '趋势折线图'} onProduct={onProduct ?? (() => {})} option={option} />
+  return <Chart label={'按日期的' + (spec?.label ?? '指标') + '趋势折线图'} onProduct={() => {}} option={option} />
 }

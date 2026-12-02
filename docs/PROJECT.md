@@ -63,6 +63,8 @@ ratios=(RatioSpec("conversion", "单位会话销量比", "units", "sessions"), .
 
 `MetricSpec.parse` 按 `kind` 分派解析器，`RatioSpec.compute` 在两个指标间做除法。加入广告模板和库存模板时，分析和存储代码**零改动**。
 
+按日模板把每天一行折回整期值时，不能假定所有指标都可加。模板用 `aggregation` 声明口径：流量型指标用 `sum`（默认）逐日累加，库存这类时点存量用 `last` 取期末快照。缺少这条声明时，库存看板的「本期可售库存」会把七天的快照相加，得到一个没有任何业务含义的数字。
+
 ### 3.2 金额用整数分
 
 `_money()` 把 `$1,234.56` 解析为 `123456`，全链路以分存储与计算，只在渲染时除以 100。避免了浮点累加误差——报表合计对不上账是这类工具最不能犯的错。
@@ -91,7 +93,16 @@ ratios=(RatioSpec("conversion", "单位会话销量比", "units", "sessions"), .
 
 ### 3.6 模板自检
 
-`_check_template` 在加载时验证：每个 `metrics` 键有对应 `fields` 声明，`diagnostics` 引用的指标存在，实体与各 `*_field` 都有列声明。把「模板写错」从运行期故障提前成启动期错误。
+`_check_template` 在加载时验证：每个 `metrics` 键有对应 `fields` 声明，`diagnostics` 与 `ratios` 引用的指标存在，`kind` 与 `aggregation` 取值合法，实体、`date_field` 与各 `*_field` 都有列声明。把「模板写错」从运行期故障提前成启动期错误。
+
+### 3.7 日粒度下的整期口径
+
+按日模板同时提供两种视图，两者必须能对上：
+
+- **趋势**：逐日序列，本期与对照期各一条线。
+- **整期合计**：按 `aggregation` 把每个实体的多行折成一个值，再对实体求和。
+
+早期实现把按日行放进 `{entity: row}` 字典，同名实体只留下最后一天，导致商品明细与整期合计相差数倍，而测试只断言了合计与趋势，恰好绕过了出错的那条路径。现在 `_aggregate` 显式折叠每个实体的全部行，并且有回归测试断言「逐行相加 == 整期合计」。
 
 ## 4. 数据模型
 
@@ -188,6 +199,8 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 - 归因的首个观察句仍以「本期{主指标}低于上期」为固定句式，流量与转化两句已按模板标签生成。
 - `parent_asin` 保留 Amazon 源列的命名，对没有该列的模板恒为空字符串。
 - 单文件 DuckDB，无并发写入控制，超出单用户场景未验证。
+- 趋势折线图把两期各自的第 1..N 天对齐到同一条横轴，未按日历日期对齐；两期天数相同时成立，天数不同时需要按日期对齐。
+- 保存是幂等的，但重复提交同一 `preview_id` 时新填的看板名称会被忽略（沿用首次保存的名称）。
 
 **已解决的早期债务**
 
@@ -206,6 +219,7 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 建议重点检查：
 
 - `reports.py` 的 `_parse_period`：校验分支较多，注意 `MAX_ERRORS` 截断后的行为。
+- `analysis.py` 的 `_fold`/`_aggregate`：按日行折叠成整期值的唯一入口，任何新的按日模板都要确认 `aggregation` 取值正确。
 - `storage.py` 的 `_prepare`：迁移顺序与幂等性，重复打开是否稳定。
 - `analysis.py` 的 `_diagnostics`：阈值比较用 `Fraction`，注意 `None` 分支。
 - `main.py` 的 `joined_view`：粒度检查在前后两侧都做，错误信息需要能定位是哪一侧。

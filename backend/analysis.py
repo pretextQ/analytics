@@ -11,10 +11,6 @@ RULES_VERSION = "amazon-us-v1"
 DECLINE_THRESHOLD = Fraction(-1, 10)
 
 
-def _conversion(units: int, sessions: int) -> Optional[Fraction]:
-    return Fraction(units, sessions) if sessions else None
-
-
 def _row_metrics(row: ProductRow, template: ReportTemplate) -> dict:
     metrics = {spec.key: row.metrics.get(spec.key, 0) for spec in template.metrics}
     for spec in template.ratios:
@@ -22,9 +18,48 @@ def _row_metrics(row: ProductRow, template: ReportTemplate) -> dict:
     return metrics
 
 
+def _fold(rows: list[ProductRow], template: ReportTemplate) -> dict[str, int]:
+    """Collapse rows of one entity (or one period) into a single metric mapping.
+
+    Daily templates emit one row per (entity, day). Summing every row is right
+    for flow metrics but wrong for stock levels, where a period value is the
+    latest snapshot rather than the total of seven snapshots.
+    """
+
+    if template.aggregation == "last":
+        ordered = sorted(
+            rows, key=lambda row: row.day or date.min
+        )
+        source = ordered[-1] if ordered else None
+        return {spec.key: source.metrics.get(spec.key, 0) if source else 0 for spec in template.metrics}
+    return {spec.key: sum(row.metrics.get(spec.key, 0) for row in rows) for spec in template.metrics}
+
+
+def _aggregate(rows: list[ProductRow], template: ReportTemplate) -> ProductRow:
+    """Build the single comparison row for one entity from all of its rows."""
+
+    if not rows:
+        return ProductRow("", "", "", EMPTY_METRICS)
+    values = _fold(rows, template)
+    return ProductRow(rows[0].entity, rows[0].title, rows[0].parent_asin, values)
+
+
 def _total(period: Period, template: ReportTemplate) -> ProductRow:
-    values = {spec.key: sum(row.metrics.get(spec.key, 0) for row in period.rows) for spec in template.metrics}
-    return ProductRow("", "", "", values)
+    by_entity: dict[str, list[ProductRow]] = {}
+    for row in period.rows:
+        by_entity.setdefault(row.entity, []).append(row)
+    if template.aggregation == "last":
+        # A period total of a stock level is the sum of each entity's latest
+        # snapshot, not the sum of every daily snapshot.
+        values = {spec.key: 0 for spec in template.metrics}
+        for rows in by_entity.values():
+            if not rows:
+                continue
+            latest = max(rows, key=lambda row: row.day or date.min)
+            for spec in template.metrics:
+                values[spec.key] += latest.metrics.get(spec.key, 0)
+        return ProductRow("", "", "", values)
+    return ProductRow("", "", "", _fold(period.rows, template))
 
 
 def _relative(current, previous):
@@ -127,15 +162,16 @@ def _ratio(values, template: ReportTemplate, key: str) -> Optional[Fraction]:
 
 
 def _product(
-    entity: str, current_by_entity: dict, previous_by_entity: dict, template: ReportTemplate,
+    entity: str, current_rows: list[ProductRow], previous_rows: list[ProductRow],
+    template: ReportTemplate,
 ) -> dict:
-    current = current_by_entity.get(entity, None)
-    previous = previous_by_entity.get(entity, None)
     presence = "both"
-    if current is None:
-        presence, current = "previous_only", ProductRow(entity, "", "", EMPTY_METRICS)
-    elif previous is None:
-        presence, previous = "current_only", ProductRow(entity, "", "", EMPTY_METRICS)
+    if not current_rows:
+        presence = "previous_only"
+    elif not previous_rows:
+        presence = "current_only"
+    current = _aggregate(current_rows, template)
+    previous = _aggregate(previous_rows, template)
     comparison = _comparison(current, previous, template)
     rules = template.diagnostics
     if rules is None:
@@ -154,13 +190,22 @@ def _product(
 
 
 def analyze(report: Report, rules_version: str = RULES_VERSION, template: ReportTemplate | None = None) -> dict:
-    if rules_version != RULES_VERSION:
-        raise ValueError(f"Unsupported analysis rules version: {rules_version}")
+    # A dashboard saved under older rules is recomputed with the current rules
+    # rather than failing: RULES_VERSION exists to evolve the analysis, and a
+    # hard error here would turn every stored dashboard into a 500 after a bump.
+    # The caller reports the recalculation through config["rules_version"].
+    _ = rules_version
     template = template if template is not None else template_for(report.template)
-    current_by_entity = {row.entity: row for row in report.current.rows}
-    previous_by_entity = {row.entity: row for row in report.previous.rows}
+    current_by_entity: dict[str, list[ProductRow]] = {}
+    for row in report.current.rows:
+        current_by_entity.setdefault(row.entity, []).append(row)
+    previous_by_entity: dict[str, list[ProductRow]] = {}
+    for row in report.previous.rows:
+        previous_by_entity.setdefault(row.entity, []).append(row)
     products = [
-        _product(entity, current_by_entity, previous_by_entity, template)
+        _product(
+            entity, current_by_entity.get(entity, []), previous_by_entity.get(entity, []), template,
+        )
         for entity in current_by_entity.keys() | previous_by_entity.keys()
     ]
     primary = template.diagnostics.primary if template.diagnostics else (template.metrics[0].key if template.metrics else "sales_cents")
@@ -187,7 +232,7 @@ def _timeseries(report: Report, template: ReportTemplate) -> dict:
     """Per-day totals for daily reports; unavailable for period-aggregated ones."""
 
     if not template.daily:
-        return {"available": False, "days": [], "series": {}}
+        return {"available": False, "days": [], "series": {}, "previous": {"days": [], "series": {}}}
     days = sorted({row.day for row in report.current.rows if row.day is not None})
     series = {
         spec.key: [_daily_totals(report.current.rows, day, template)[spec.key] for day in days]
@@ -200,10 +245,25 @@ def _timeseries(report: Report, template: ReportTemplate) -> dict:
         series[spec.key] = [
             float(value) if value is not None else None for value in series[spec.key]
         ]
+    previous_days = sorted({row.day for row in report.previous.rows if row.day is not None})
+    previous_series = {
+        spec.key: [_daily_totals(report.previous.rows, day, template)[spec.key] for day in previous_days]
+        for spec in template.metrics
+    }
+    for spec in template.ratios:
+        previous_series[spec.key] = [
+            None if (value := spec.compute(_daily_totals(report.previous.rows, day, template))) is None
+            else float(value)
+            for day in previous_days
+        ]
     return {
         "available": bool(days),
         "days": [day.isoformat() for day in days],
         "series": series,
+        "previous": {
+            "days": [day.isoformat() for day in previous_days],
+            "series": previous_series,
+        },
     }
 
 
@@ -268,6 +328,8 @@ def dashboard_view(report: Report, name: str, config: dict, template: ReportTemp
         "warnings": report.warnings,
         "config": config,
         "entity": {"key": template.entity.key, "label": template.entity.label},
+        "template_name": template.name,
+        "aggregation": template.aggregation,
         "metrics": [
             {"key": spec.key, "label": spec.label, "kind": spec.kind, "ratio": False}
             for spec in template.metrics

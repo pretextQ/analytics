@@ -75,7 +75,10 @@ class ReportTemplate:
     currency_field: str = "currency"
     date_field: str = ""
     link_metric: str = ""
-    quantities: dict[str, set[str]] | None = None
+    # How daily rows collapse into one period value. Flow metrics (sales,
+    # sessions) add up; stock levels (inventory) do not, so they take the last
+    # day of the period instead of a meaningless sum of snapshots.
+    aggregation: str = "sum"
 
     @property
     def daily(self) -> bool:
@@ -219,6 +222,7 @@ AMAZON_INVENTORY = ReportTemplate(
     diagnostics=None,
     currency_field="",
     link_metric="available",
+    aggregation="last",
 )
 
 TEMPLATES: dict[str, ReportTemplate] = {
@@ -305,7 +309,7 @@ def _read_csv(contents: bytes, period: str) -> tuple[list[str], list[list[str]],
             rows.append(values)
             row_numbers.append(reader.line_num)
             if len(rows) > MAX_ROWS:
-                errors.append(issue(period, f"单个 CSV 最多支持 {MAX_ROWS:,} 个商品。"))
+                errors.append(issue(period, f"单个 CSV 最多支持 {MAX_ROWS:,} 行数据。"))
                 break
         if errors:
             raise ReportValidationError(errors)
@@ -360,13 +364,18 @@ def _money(value: str) -> int:
 
 
 def _percent(value: str) -> int:
-    """Parse a percentage into basis points (1% == 100)."""
+    """Parse a percentage into hundredths of a percent (12.5% == 1250).
+
+    The scale matches the other metric kinds: one integer unit is one
+    hundredth of the display unit, so 12.5% is stored as 1250 and rendered
+    back as 12.5%.
+    """
 
     match = re.fullmatch(rf"({INTEGER_PATTERN}(?:\.[0-9]{{1,2}})?)\s*%?", value.strip())
     if not match:
         raise ValueError("请填写百分比，例如 12.5% 或 12.5。")
     whole, _, fraction = match[1].partition(".")
-    scaled = _integer(whole) * 10_000 + int((fraction or "").ljust(4, "0")[:4])
+    scaled = _integer(whole) * 100 + int((fraction or "").ljust(2, "0")[:2])
     if scaled > MAX_INTEGER:
         raise ValueError("数值过大。")
     return scaled
@@ -386,23 +395,31 @@ def _decimal(value: str) -> int:
 
 
 DATE_FORMATS = ("%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%Y%m%d")
+METRIC_KINDS = {"money", "count", "ratio", "decimal"}
+AGGREGATIONS = {"sum", "last"}
 
 
-def _parse_day(value: str, period: str) -> date | None:
-    """Parse a date cell, returning None when the column is blank."""
+def _parse_day(value: str, period: str) -> date:
+    """Parse a date cell.
+
+    A blank cell is an error, not a missing value: dropping the day would make
+    the row count and the daily series disagree, and two blank cells for the
+    same entity used to collide in the duplicate lookup.
+    """
 
     text = (value or "").strip()
     if not text:
-        return None
+        raise ReportValidationError(
+            [issue(period, "日期列不能为空。", field="日期")]
+        )
     for pattern in DATE_FORMATS:
         try:
-            parsed = datetime.strptime(text, pattern).date()
+            return datetime.strptime(text, pattern).date()
         except ValueError:
             continue
-        if parsed.isoformat() != text and pattern != "%Y%m%d":
-            continue
-        return parsed
-    raise ReportValidationError([issue(period, f"无法识别日期「{text}」，请使用 YYYY-MM-DD 格式。", field="日期")])
+    raise ReportValidationError(
+        [issue(period, f"无法识别日期「{text}」，请使用 YYYY-MM-DD 格式。", field="日期")]
+    )
 
 
 def _check_template(template: ReportTemplate) -> None:
@@ -412,7 +429,7 @@ def _check_template(template: ReportTemplate) -> None:
         raise ValueError(f"Template {template.key} declares metrics without matching fields: {', '.join(unknown)}")
     referenced = {
         template.entity.key, template.title_field, template.parent_field,
-        template.marketplace_field, template.currency_field,
+        template.marketplace_field, template.currency_field, template.date_field,
     }
     if template.link_metric and template.link_metric not in template.metric_keys:
         raise ValueError(
@@ -432,6 +449,26 @@ def _check_template(template: ReportTemplate) -> None:
             missing.append(template.diagnostics.conversion)
         if missing:
             raise ValueError(f"Template {template.key} diagnostics reference unknown metrics: {', '.join(missing)}")
+    # A ratio whose numerator/denominator is not a declared metric would parse
+    # fine and then silently yield a null ratio at runtime.
+    known = set(template.metric_keys)
+    broken_ratios = [
+        spec.key for spec in template.ratios
+        if spec.numerator not in known or spec.denominator not in known
+    ]
+    if broken_ratios:
+        raise ValueError(
+            f"Template {template.key} ratios reference unknown metrics: {', '.join(broken_ratios)}"
+        )
+    unknown_kinds = sorted({spec.kind for spec in template.metrics} - METRIC_KINDS)
+    if unknown_kinds:
+        raise ValueError(
+            f"Template {template.key} declares unknown metric kinds: {', '.join(unknown_kinds)}"
+        )
+    if template.aggregation not in AGGREGATIONS:
+        raise ValueError(
+            f"Template {template.key} declares an unknown aggregation: {template.aggregation}"
+        )
 
 
 def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) -> tuple[Period, list[dict]]:
@@ -451,12 +488,19 @@ def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) ->
     values[entity.key] = values[entity.key].map(entity.normalize)
     days = {}
     if template.daily:
-        parsed_dates = values[template.date_field].map(lambda text: _parse_day(text, period))
-        day_errors = [item for item in parsed_dates if isinstance(item, ReportValidationError)]
-        if day_errors:
-            raise day_errors[0]
-        values[template.date_field] = parsed_dates
-        days = parsed_dates.to_dict()
+        parsed_dates = {}
+        date_errors: list[dict] = []
+        for row_number, text in values[template.date_field].items():
+            try:
+                parsed_dates[row_number] = _parse_day(text, period)
+            except ReportValidationError as error:
+                for item in error.errors:
+                    date_errors.append({**item, "row": int(row_number)})
+                parsed_dates[row_number] = None
+        if date_errors:
+            raise ReportValidationError(date_errors[:MAX_ERRORS])
+        values[template.date_field] = values.index.map(parsed_dates)
+        days = parsed_dates
         duplicate_rows = values.duplicated(subset=[entity.key, template.date_field], keep="first")
     else:
         duplicate_rows = values[entity.key].duplicated(keep="first")
@@ -466,7 +510,6 @@ def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) ->
     errors: list[dict] = []
     rows: list[ProductRow] = []
     field_labels = {field.key: field.label for field in template.fields}
-    quantities = template.quantities or {}
     for record in values.itertuples():
         row_number = int(record.Index)
         key = getattr(record, entity.key)
@@ -487,7 +530,7 @@ def _parse_period(source: PeriodInput, template: ReportTemplate, period: str) ->
         parsed = {}
         for spec in template.metrics:
             try:
-                parsed[spec.key] = spec.parse(getattr(record, spec.key), quantities.get(spec.key, frozenset()))
+                parsed[spec.key] = spec.parse(getattr(record, spec.key))
             except ValueError as error:
                 errors.append(issue(period, str(error), row=row_number, field=field_labels[spec.key]))
         if len(errors) >= MAX_ERRORS:

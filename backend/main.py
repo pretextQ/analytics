@@ -36,7 +36,11 @@ class PreviewCache:
         identifier = uuid4().hex
         with self._lock:
             now = monotonic()
-            while self._items and (len(self._items) >= MAX_PENDING_PREVIEWS or next(iter(self._items.values()))[0] <= now):
+            # Expired entries can sit anywhere in the order, so sweep them all
+            # instead of only evicting the head.
+            for key in [key for key, (expiry, _) in self._items.items() if expiry <= now]:
+                del self._items[key]
+            while len(self._items) >= MAX_PENDING_PREVIEWS:
                 self._items.popitem(last=False)
             self._items[identifier] = (now + PREVIEW_TTL_SECONDS, report)
         return identifier
@@ -231,10 +235,15 @@ def create_app(store: DashboardStore | None = None) -> FastAPI:
         if report is None:
             existing = storage.get(payload.preview_id)
             if existing is not None:
+                # Retrying a save is idempotent, but the retry may carry a new
+                # name; keep the stored dashboard and apply the rename.
+                if payload.name and payload.name != existing["name"]:
+                    return storage.update(payload.preview_id, name=payload.name) or existing
                 return existing
             raise _error(404, "预览已过期，请重新导入或载入模拟数据。")
         template = template_for(report.template)
-        config = {**default_config(template), **payload.config.model_dump(exclude_none=True)}
+        updates = _check_metric(payload.config.model_dump(exclude_none=True), template)
+        config = {**default_config(template), **updates}
         dashboard = storage.save(payload.preview_id, report, payload.name or template.name, config)
         previews.discard(payload.preview_id)
         return dashboard

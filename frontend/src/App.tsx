@@ -176,7 +176,7 @@ export function App() {
           </a>
         })}
       </nav>
-      <div className="sidebar-foot"><small>当前模板</small><strong>亚马逊商品周报</strong></div>
+      <div className="sidebar-foot"><small>当前模板</small><strong>{selected?.template_name ?? '两期对比'}</strong></div>
     </aside>
 
     <div className="workspace">
@@ -238,7 +238,7 @@ export function App() {
             </select>} />
         ) : selectedId || saved === undefined ? <section className="card" role="status">正在读取看板…</section>
           : <>
-            <header className="page-title"><div><h1>{page === 'explore' ? '数据探索' : '亚马逊商品周报'}</h1>
+            <header className="page-title"><div><h1>{page === 'explore' ? '数据探索' : '分析看板'}</h1>
               <p>对比两期销售、流量和转化表现。</p></div></header>
             <section className="card empty-state">
               <h2>还没有保存的看板</h2><p>导入两期销售及流量报表，或使用示例数据预览分析。</p>

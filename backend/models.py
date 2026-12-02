@@ -16,7 +16,7 @@ class MetricSpec:
     kind: str
     definition: str = ""
 
-    def parse(self, value: str, ratio_denominators: frozenset[str] = frozenset(), **kwargs) -> int:
+    def parse(self, value: str) -> int:
         from .reports import _decimal, _integer, _money, _percent
 
         if self.kind == "money":

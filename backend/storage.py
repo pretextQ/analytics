@@ -113,7 +113,12 @@ def _merge_config(stored: dict, template, updates: dict | None = None) -> dict:
     from .analysis import default_config
 
     keep = {key: value for key, value in stored.items() if key not in STALE_CONFIG_KEYS}
-    merged = {**default_config(template), **keep, **(updates or {})}
+    defaults = default_config(template)
+    # A dashboard written under older analysis rules is recomputed with the
+    # current ones; the stored version is metadata, not a hard gate.
+    if keep.get("rules_version") != defaults["rules_version"]:
+        keep["rules_version"] = defaults["rules_version"]
+    merged = {**defaults, **keep, **(updates or {})}
     if merged.get("explore_metric") not in template.metric_keys:
         merged["explore_metric"] = default_config(template)["explore_metric"]
     if merged.get("explore_chart") not in ("bar", "pie"):
@@ -167,7 +172,8 @@ class DashboardStore:
         if not DashboardStore._has_table(connection, table):
             return
         columns = connection.execute(
-            "SELECT column_name FROM information_schema.columns WHERE table_name = ?", [table]
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_schema = current_schema() AND table_name = ?", [table]
         ).fetchall()
         if any(name == "day" for (name,) in columns):
             return
@@ -194,7 +200,8 @@ class DashboardStore:
     @staticmethod
     def _has_table(connection, name: str) -> bool:
         return connection.execute(
-            "SELECT count(*) FROM information_schema.tables WHERE table_name = ?", [name]
+            "SELECT count(*) FROM information_schema.tables"
+            " WHERE table_schema = current_schema() AND table_name = ?", [name]
         ).fetchone()[0] > 0
 
     @staticmethod
@@ -203,25 +210,40 @@ class DashboardStore:
 
         if not DashboardStore._has_table(connection, "report_rows"):
             return
-        existing = connection.execute("SELECT count(*) FROM report_entities").fetchone()[0]
-        if existing:
-            connection.execute("DROP TABLE IF EXISTS report_rows")
-            return
-        connection.execute(
-            """
-            INSERT INTO report_entities (dashboard_id, period, entity, day, title, parent)
-            SELECT dashboard_id, period, asin, DATE '0001-01-01', title, parent_asin FROM report_rows
-            """
-        )
-        for metric in LEGACY_METRICS:
+        # Only skip rows that were already migrated: a previous run may have
+        # stopped halfway, and dropping the legacy table outright would lose
+        # every dashboard that had not been copied yet.
+        connection.execute("BEGIN TRANSACTION")
+        try:
             connection.execute(
-                f"""
-                INSERT INTO report_metrics (dashboard_id, period, entity, day, metric, value)
-                SELECT dashboard_id, period, asin, DATE '0001-01-01', ?, {metric} FROM report_rows
-                """,
-                [metric],
+                """
+                INSERT INTO report_entities (dashboard_id, period, entity, day, title, parent)
+                SELECT dashboard_id, period, asin, DATE '0001-01-01', title, parent_asin
+                FROM report_rows AS legacy
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM report_entities AS done
+                    WHERE done.dashboard_id = legacy.dashboard_id
+                )
+                """
             )
-        connection.execute("DROP TABLE IF EXISTS report_rows")
+            for metric in LEGACY_METRICS:
+                connection.execute(
+                    f"""
+                    INSERT INTO report_metrics (dashboard_id, period, entity, day, metric, value)
+                    SELECT dashboard_id, period, asin, DATE '0001-01-01', ?, {metric}
+                    FROM report_rows AS legacy
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM report_metrics AS done
+                        WHERE done.dashboard_id = legacy.dashboard_id AND done.metric = ?
+                    )
+                    """,
+                    [metric, metric],
+                )
+            connection.execute("DROP TABLE IF EXISTS report_rows")
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
 
     def save(self, dashboard_id: str, report: Report, name: str, config: dict) -> dict:
         with self._lock:
@@ -303,11 +325,14 @@ class DashboardStore:
             with duckdb.connect(str(self.path)) as connection:
                 self._prepare(connection)
                 existing = connection.execute(
-                    "SELECT id FROM dashboard_links WHERE (left_id = ? AND right_id = ?) OR (left_id = ? AND right_id = ?)",
+                    "SELECT id, left_id, right_id FROM dashboard_links"
+                    " WHERE (left_id = ? AND right_id = ?) OR (left_id = ? AND right_id = ?)",
                     [left_id, right_id, right_id, left_id],
                 ).fetchone()
                 if existing is not None:
-                    return {"id": existing[0], "left_id": left_id, "right_id": right_id}
+                    # Report the stored orientation, not the caller's argument
+                    # order, so both directions return the same row.
+                    return {"id": existing[0], "left_id": existing[1], "right_id": existing[2]}
                 link_id = uuid4().hex
                 connection.execute(
                     "INSERT INTO dashboard_links (id, left_id, right_id) VALUES (?, ?, ?)",

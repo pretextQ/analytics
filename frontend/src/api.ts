@@ -38,6 +38,8 @@ type Report = Omit<DashboardSummary, 'id' | 'created_at'> & {
   config: DashboardConfig
   metrics: MetricSpec[]
   entity: { key: string; label: string }
+  template_name: string
+  aggregation: 'sum' | 'last'
   analysis: {
     totals: Comparison
     products: Product[]
@@ -48,6 +50,10 @@ type Report = Omit<DashboardSummary, 'id' | 'created_at'> & {
       available: boolean
       days: string[]
       series: Record<string, (number | null)[]>
+      previous?: {
+        days: string[]
+        series: Record<string, (number | null)[]>
+      }
     }
   }
 }
