@@ -1,86 +1,65 @@
 # 览数 · 项目文档
 
-面向代码 review 与后续维护。README 讲怎么用，本文讲为什么这样写。
+面向代码审查和维护。操作步骤见 [README](../README.md)。
 
 ## 1. 目标与边界
 
 览数对比亚马逊美国站和独立站的运营报表。在支持归因的模板中，它标出指标下滑的实体，并给出**可观察的现象**与**待核查的原因**。
 
-明确的边界：
-
-- 单机、单人工具。没有账号、权限、多租户或并发写入设计。
-- 只做对比与归因，不做预测，不自动下结论。所有建议都表述为「需核查」，不宣称因果。
-- 数据不出本机。
+本地单人使用，分析数据保存在本机 DuckDB。六个内置模板均使用美国站和美元，分为「亚马逊美国站」的五个模板和「独立站与自营渠道」的 SKU 销售日报。模板各自声明站点、币种和规则版本。
 
 ## 2. 分层架构
 
-```
-                 ┌─────────────────────────────┐
-   CSV  ────────►│ reports.py   解析与校验      │
-                 └──────────────┬──────────────┘
-                                │ Report / Period / ProductRow
-                 ┌──────────────▼──────────────┐
-                 │ analysis.py  计算与归因      │
-                 └──────────────┬──────────────┘
-                                │ dict（视图模型）
-                 ┌──────────────▼──────────────┐
-                 │ storage.py   DuckDB 持久化   │
-                 └──────────────┬──────────────┘
-                                │ JSON
-                 ┌──────────────▼──────────────┐
-                 │ main.py      FastAPI 路由    │
-                 └──────────────┬──────────────┘
-                                │ HTTP
-                 ┌──────────────▼──────────────┐
-                 │ frontend/src React + ECharts │
-                 └─────────────────────────────┘
+```text
+React / ECharts ── HTTP ── FastAPI
+                             ├─ reports.py  ── CSV → Period / Report
+                             ├─ analysis.py ── Report → 看板、明细、趋势
+                             ├─ storage.py  ── Report / Period ↔ DuckDB
+                             └─ export.py   ── 对比、联动明细 → CSV
 ```
 
-依赖方向单向向下。`models.py` 是唯一的共享数据结构层，不依赖其他模块。
-
-### 模块职责
-
-| 文件 | 职责 | 不做什么 |
-|---|---|---|
-| `models.py` | 数据类与指标规格（`MetricSpec`、`RatioSpec`、`ProductRow`、`Period`、`Report`） | 不含业务规则 |
-| `reports.py` | 模板注册、CSV 解码、字段映射、逐行校验、构建 `Report` | 不做跨期比较 |
-| `analysis.py` | 两期对齐、指标计算、变化与归因、时间序列、表连接 | 不碰 IO |
-| `storage.py` | DuckDB schema、读写、迁移、看板关联 | 不做指标计算 |
-| `main.py` | 路由、请求校验、错误映射、预览缓存 | 不含业务逻辑 |
+| 文件 | 职责 |
+|---|---|
+| `models.py` | 领域对象、指标规格与金额舍入 |
+| `reports.py` | 注册模板，解析和校验单期或两期 CSV，从字段映射识别独立站销售口径 |
+| `analysis.py` | 汇总指标、对齐两期、计算变化与归因、选择连续批次、连接每日数据 |
+| `storage.py` | 持久化、迁移、批次去重、看板关联和按实体读取。读取看板时使用当前模板重新计算视图 |
+| `main.py` | 路由、接口参数与错误格式、预览缓存和明细缓存 |
+| `export.py` | 按指标规格写 CSV，保留来源和缺值，处理有公式前缀的文本 |
 
 ## 3. 核心设计决策
 
-### 3.1 指标是数据，不是代码
+### 3.1 模板声明报表口径
 
 早期版本把 `sales_cents`/`units`/`sessions` 硬编码在模型、分析、存储和界面四处。加第二个报表模板时这个设计直接失效。
 
-现在模板声明 `metrics` 与 `ratios`，下游全部迭代模板：
+现在模板声明 `metrics` 与 `ratios`，解析、计算和视图据此处理字段：
 
 ```python
 metrics=(MetricSpec("sales_cents", "销售额", "money"), ...),
 ratios=(RatioSpec("conversion", "单位会话销量比", "units", "sessions"), ...),
 ```
 
-`MetricSpec.parse` 按 `kind` 分派解析器，`RatioSpec.compute` 在两个指标间做除法。加入广告模板和库存模板时，分析和存储代码**零改动**。
+`MetricSpec.parse` 按 `kind` 分派解析器，`RatioSpec.compute` 用声明的分子和分母计算。看板的主指标来自 `diagnostics.primary`，无归因配置时取首个原始指标。图表、摘要和明细首列沿用同一看板主指标。
 
-派生指标有两种形态，用 `RatioSpec.kind` 区分：
+派生指标的展示和变化口径由 `RatioSpec.kind` 决定。
 
 | kind | 含义 | 渲染 | 变化的口径 |
 |---|---|---|---|
-| `ratio`（默认） | 占整体的份额 | 百分比 | 百分点 |
-| `mean` | 每单位的平均，如客单价 | 分子自己的单位（`unit`：`money` 或 `count`） | 相对百分比 |
+| `ratio`（默认） | 比率，如点击率和 ACOS | 百分比 | 指标卡用百分点 |
+| `mean` | 每单位均值，如客单价 | 按 `unit` 显示金额或数量 | 指标卡用相对百分比 |
 
-客单价 `sales_cents ÷ orders` 的单位是美分／单。独立站样例的本期客单价为 `$29.15`，较对照期变化 `−2.58%`。探索页用条形图对比各 SKU 的客单价，构成图用于可加总的原始指标。CSV 中份额使用百分比，均值沿用原单位。
+客单价 `sales_cents ÷ orders` 的单位是美分／单。独立站样例的本期客单价为 `$29.15`，较对照期变化 `−2.58%`。探索页支持原始指标和每单位均值，构成图只用于原始指标。均值切换为条形图后，所选指标可随看板配置保存。
 
-因为 `mean` 不是份额，`diagnostics.conversion` 只接受 `ratio`——用平均单价去解释销量变化会得出错误归因。
+`diagnostics.conversion` 要求引用 `ratio`。启用归因的模板用导入数据描述主指标变化，并按模板指定的流量、转化率和每单位金额列出观察与待核查项。
 
-模板用 `aggregation` 声明按日行的汇总口径。流量指标用 `sum`（默认）逐日累加，库存等时点存量用 `last` 汇总各实体在所选周期内最近一次快照。明细提供快照日期，预览和看板提示各期有多少实体使用了早于期末的快照。
+模板用 `aggregation` 声明整期口径。销售、流量等指标用 `sum` 累加每天的记录，库存用 `last` 取各实体在周期内最后一次有记录的快照并汇总。库存明细保留快照日期，预览和看板提示有多少实体使用了早于期末的快照。按日序列独立汇总当天有记录的行，所以期末库存合计可能与最后一天的图点不同。
 
 ### 3.2 金额用整数分
 
-`_money()` 把 `$1,234.56` 解析为 `123456`，全链路以分存储与计算，只在渲染时除以 100。避免了浮点累加误差——报表合计对不上账是这类工具最不能犯的错。
+`_money()` 把 `$1,234.56` 解析为 `123456`。导入的金额用整数美分保存并累加，避免浮点累加误差。
 
-派生指标以 `Fraction` 计算，份额序列化为数值。金额均值的展示和导出统一按美分舍入，变化率保留计算精度。
+派生指标以 `Fraction` 计算。整期均值先保留到分子单位的百分之一，输出 JSON 时变为数值。金额在界面和 CSV 中舍入到整美分，半美分向远离零的方向取整。变化率以舍入显示前的指标值为基础。
 
 ### 3.3 指标长表存储
 
@@ -88,34 +67,36 @@ ratios=(RatioSpec("conversion", "单位会话销量比", "units", "sessions"), .
 
 `day` 参与主键以支持日粒度。整期汇总的模板没有行级日期，写入哨兵日期 `0001-01-01`，读取时还原为 `None`，API 层永远看不到哨兵值。
 
-### 3.4 零分母是「无值」，不是 0
+### 3.4 缺值和真实零值
 
-`RatioSpec.compute` 在分母为 0 时返回 `None`，JSON 中为 `null`，界面显示为 `—`。把「零会话」当成「转化率为 0」会得出完全错误的结论。
+`RatioSpec.compute` 在分母为 0 时返回 `None`，JSON 中为 `null`，界面显示为 `—`。整期比率用合计分子和合计分母计算，零分母提醒按实体的整期口径计数。对比时缺席实体的原始指标按 0 参与汇总，与零基数比较的相对变化留空。
 
-同一原则贯穿表连接：缺失的库存快照不补 0，而是单独计数并提示。
+联动中只有一侧有记录的实体日期点保留另一侧的缺值，并单独计数。CSV 以空单元格表示缺值，真实零值按指标格式输出。
 
 ### 3.5 预览不落盘
 
-`/api/preview` 只把 `Report` 放进内存 `PreviewCache`（TTL 1 小时、最多 8 条、FIFO 淘汰），`POST /api/dashboards` 才写入 DuckDB。
+`POST /api/preview` 和示例预览把 `Report` 放入进程内的 `PreviewCache`。有效期 1 小时，最多 8 条，满时先淘汰最早插入项。之后可从预览保存单期批次，或把整个预览保存为看板。两种保存会写入 DuckDB。
 
-这样用户可以先反复调整日期和文件而不产生垃圾数据。测试对此有强断言（`assertFalse(self.data_dir.exists())`）。
+用户可以反复调整日期和文件。测试在未保存时断言数据目录仍未创建。
 
-保存是幂等的：预览过期后重复提交同一 `preview_id` 会返回已存在的看板，而不是报错；请求里带了新名称时顺带应用改名，因此「重试保存」不会丢掉用户刚输入的名字。
+直接保存看板时以 `preview_id` 作为看板 ID，保存成功后清除对应的预览缓存。需要复用的批次应先从预览入库。重复提交已成功保存的 ID 返回已有看板，带新名称时应用改名。从两个批次生成看板时每次分配新的看板 ID。
 
 单期导入通过 `POST /api/batches/import` 接收 multipart 字段 `file`、`start`、`end` 和 `template`。服务校验表头、行内容与日期，再把该期规范化数据存为批次。
 
 ### 3.6 模板自检
 
-`_check_template` 在加载时验证：每个 `metrics` 键有对应 `fields` 声明，`diagnostics` 与 `ratios` 引用的指标存在，`kind` 与 `aggregation` 取值合法，实体、`date_field` 与各 `*_field` 都有列声明。把「模板写错」从运行期故障提前成启动期错误。
+`parse_batch` 和 `parse_report` 在解析 CSV 前调用 `_check_template`。它检查指标对应输入列、派生指标及归因引用、指标与聚合类型，以及实体和日期等字段引用。
+
+每份 CSV 上限为 12 MiB 和 20,000 个非空数据行。两期预览要求周期等长、对照期早于本期，按日明细的行日期须在所选周期内。独立站每份 CSV 需要选定一列成交金额。两期明确使用不同的净销售额、毛销售额口径时拒绝对比。「成交金额」「销售额」等通用列名仍可用于历史数据。
 
 ### 3.7 日粒度下的整期口径
 
-按日模板同时提供两种视图，两者必须能对上：
+按日模板提供各期的每日趋势和整期合计。
 
-- **趋势**：逐日序列，本期与对照期各一条线。
-- **整期合计**：按 `aggregation` 把每个实体的多行折成一个值，再对实体求和。
+- 趋势先按日汇总各项原始指标，再计算该日的派生指标。
+- 整期对比先按模板口径汇总实体的全部记录，再求各期总量和派生指标。按日实体使用最近一条非空标题和上级编号，本期缺失时可用对照期的数据。
 
-早期实现把按日行放进 `{entity: row}` 字典，同名实体只留下最后一天，导致商品明细与整期合计相差数倍，而测试只断言了合计与趋势，恰好绕过了出错的那条路径。现在 `_aggregate` 显式折叠每个实体的全部行，并且有回归测试断言「逐行相加 == 整期合计」。
+早期实现使用 `{entity: row}` 存放按日行，同一实体只留下最后一天。如今回归测试把明细里各实体的原始指标逐项相加，对照整期合计，确保两条计算路径一致。
 
 ## 4. 数据模型
 
@@ -127,7 +108,7 @@ Period(start, end, filename, rows: list[ProductRow])
 Report(template, site, currency, is_demo, current, previous, fields, warnings)
 ```
 
-`ProductRow.entity` 存放模板声明的键值：商品模板中是子 ASIN，广告模板中是广告活动名。API 响应中的对应字段同样是 `entity`，界面上的显示名取 `template.entity.label`。
+`ProductRow.entity` 存放模板声明的键值，可以是子 ASIN、广告活动名或独立站 SKU。API 使用 `entity` 字段返回该值，界面从 `template.entity.label` 读取显示名。
 
 `day` 为 `None` 表示整期汇总行。
 
@@ -135,15 +116,17 @@ Report(template, site, currency, is_demo, current, previous, fields, warnings)
 
 | 表 | 主键 | 说明 |
 |---|---|---|
-| `dashboards` | `id` | 看板头信息、两期元数据、字段映射、警告、配置 |
+| `dashboards` | `id` | 看板元数据、两期字段映射、警告、配置和可选的批次来源 |
 | `report_entities` | `(dashboard_id, period, entity, day)` | 实体与其标题/上级 |
 | `report_metrics` | `(dashboard_id, period, entity, day, metric)` | 指标值 |
-| `dashboard_links` | `id` + `UNIQUE(left_id, right_id)` | 看板关联，无序对 |
-| `batches` | `id` | 单期报表元数据、字段映射及内容指纹 |
+| `dashboard_links` | `id` | 看板关联。存储保留首次建立时的方向，反向请求复用同一条记录 |
+| `batches` | `id` | 单期报表元数据、字段映射及唯一内容指纹 |
 | `batch_entities` | `(batch_id, entity, day)` | 单期报表的实体、名称和上级编号 |
 | `batch_metrics` | `(batch_id, entity, day, metric)` | 单期报表的指标值 |
 
 `config` 是 JSON 列，保存 `explore_metric`、`explore_chart`、`rules_version` 及由模板派生的指标元数据。
+
+Windows 默认使用 `%LOCALAPPDATA%\Lanshu\lanshu.duckdb`。`LANSHU_DATA_DIR` 可指定数据目录，适合让浏览器验证和截图使用各自的临时库。
 
 ### 4.3 迁移
 
@@ -154,7 +137,7 @@ Report(template, site, currency, is_demo, current, previous, fields, warnings)
 3. `_ensure_batch_columns` —— 给旧看板补充批次来源列
 4. `_migrate_legacy` —— 把更早的 `report_rows` 宽表折叠进长表并删除
 
-顺序不能调换：`_migrate_legacy` 依赖 `report_entities` 已存在。迁移测试 `test_legacy_report_rows_database_is_migrated_in_place` 会用真实旧库结构验证。
+`_migrate_legacy` 依赖长表已就绪。迁移测试覆盖宽表升级，以及从遗留的 `_preday` 备份恢复两张日粒度表。
 
 配置中的陈旧键（旧版硬编码的 `metric_definitions` 等）在 `_merge_config` 中丢弃，改由当前模板重新生成。
 
@@ -181,14 +164,14 @@ Report(template, site, currency, is_demo, current, previous, fields, warnings)
 | POST | `/api/dashboards/{id}/entities` | 分页、筛选和排序对比明细 |
 | GET | `/api/dashboards/{id}/entity?entity=…` | 查询单个实体的对比明细 |
 | POST | `/api/dashboards/{id}/export` | 导出筛选后的所有对比明细 |
-| PATCH | `/api/dashboards/{id}` | 改名称 |
+| PATCH | `/api/dashboards/{id}` | 修改名称或图表配置 |
 | PATCH | `/api/dashboards/{id}/config` | 改图表配置 |
 | GET/POST | `/api/dashboards/{id}/links` | 列出/建立关联 |
 | DELETE | `/api/links/{link_id}` | 解除关联 |
 | GET | `/api/dashboards/{id}/joined/{other}` | 按日连接两份明细 |
 | GET | `/api/dashboards/{id}/joined/{other}/export` | 导出两张看板的按日联动明细 |
 
-状态码约定：`422` 表示输入有问题（校验失败、模板不支持、粒度不匹配），`404` 表示对象不存在，`500` 表示本地数据读写失败。
+`422` 表示输入校验失败或报表彼此不兼容，`404` 表示所需对象不存在或预览已过期。本地数据访问失败时返回 `500`。
 
 ## 6. 前端结构
 
@@ -207,29 +190,42 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 
 图表 option 用 `useMemo` 按数据与规格缓存，避免父组件重渲染触发 `setOption(..., true)` 全量替换。
 
-**已知陷阱**：ECharts 的 `aria.enabled` 会用生成的描述覆盖容器的 `aria-label`，因此图表额外带 `data-chart-label` 作为测试与无障碍钩子。
+图表容器使用 `role="img"` 和 `aria-label` 提供无障碍信息。ECharts 可能更新 `aria-label`，浏览器检查通过 `data-chart-label` 定位图表。
 
 ## 7. 测试策略
 
 | 文件 | 覆盖 |
 |---|---|
-| `test_reports.py` | 编码嗅探、引号解析、表头歧义、金额与日期解析、样例数据口径 |
+| `test_reports.py` | 编码、引号与表头映射、金额与日期解析、独立站净额和毛额校验、零分母提示 |
 | `test_analysis.py` | 对齐、加权转化率、归因阈值与数值句式、站点分隔的关联键、第二模板通用性、模板自检 |
-| `test_api.py` | 端到端 API、预览不落盘、幂等保存与改名、迁移、关联与站点校验、日粒度校验 |
+| `test_api.py` | API、预览与持久化、保存重试与改名、旧库迁移和恢复、精确实体读取、库存快照与联动校验 |
 | `test_ads_product.py`、`test_entities.py`、`test_export.py` | 商品广告合并、明细查询和导出 |
 | `test_batches.py`、`test_trend.py` | 单期入库、批次复用和多期趋势 |
 | `checks/verify_trend.py` | 从原始 CSV 独立复算趋势数值并检查模板隔离 |
 | `checks/browser.mjs` | 真实 Chromium 走完整用户流程，含重启后恢复 |
 
-测试使用仓库示例和边界用例生成的 CSV。Windows CI 运行单测、趋势复核、前端检查与构建、前端依赖审计和浏览器回归。
+测试使用仓库示例和边界用例生成的 CSV。Windows CI 使用 Python 3.11、Node.js 22 和 Playwright Chromium，运行 Python 源码检查、单测、趋势复核、前端依赖审计、类型检查、构建和浏览器回归。 [Windows CI](../.github/workflows/windows.yml)
+
+### README 截图
+
+按 README 配置 Python、Playwright 和 Chromium 后，在仓库根目录运行 `node checks/shots.mjs`。脚本启动本地 FastAPI 和 Vite，使用独立临时数据库和仓库合成样例，默认把六张图写入 `docs/images/`。 [脚本](../checks/shots.mjs) · [运行环境](../README.md)
+
+| 截图 | 界面 |
+|---|---|
+| [dashboard.jpg](images/dashboard.jpg) | 亚马逊商品周报的两期看板 |
+| [detail.jpg](images/detail.jpg) | 单个子 ASIN 的变化和归因 |
+| [linked.jpg](images/linked.jpg) | 每日销售与库存的联动折线和明细 |
+| [storefront.jpg](images/storefront.jpg) | 独立站 SKU 销售日报 |
+| [library.jpg](images/library.jpg) | 按来源分组的亚马逊和独立站报表批次 |
+| [trend.jpg](images/trend.jpg) | 亚马逊商品周报近四期销售额，以最早一期为比较基期 |
 
 ## 8. 设计边界与已解决债务
 
-**设计边界**（刻意不做，不是待办）
+### 使用范围
 
-- 单机、单人、单文件 DuckDB。没有并发写入控制，超出单用户场景未验证。
-- 只支持单一站点（US）与单一币种（USD）。`MARKETS`/`CURRENCIES` 是可扩展的表，但校验逻辑假定站点固定。
-- 只做对比与归因，不做预测，不宣称因果。
+- 单机、单人、单文件 DuckDB。一个 `DashboardStore` 实例用进程内锁串行访问数据库。
+- 模板固定声明站点、币种及可识别的列值，内置模板统一为 US/USD。
+- 归因规则输出可观察的指标变化和待核查项。
 
 **仍存在的实现取舍**
 
@@ -238,7 +234,7 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 
 **已解决的早期债务**
 
-- **保存幂等且可改名**。重复提交同一 `preview_id` 会返回已存在的看板，并在请求带新名称时应用改名（回归测试 `test_repeated_save_applies_the_new_name`）。早期文档曾写「新名称被忽略」，该说法已随修复失效。
+- **保存幂等且可改名**。`test_repeated_save_applies_the_new_name` 验证重复保存返回同一个看板并应用新名称。
 - **归因首句由数据驱动**。首个观察句不再使用固定句式，而是渲染两期的实际值与变化率，例如「本期销售额为 $1,395.00，上期为 $1,869.30，下降 25.37%。」。上升时同一句式陈述「持平或上升」，不会把上升描述成下滑。句式由 `diagnostics.primary` 决定，指标按 `MetricSpec.kind` 格式化。
 - **关联范围一致**。两侧都须为按日报表，并具有相同的站点、币种和实体编号类型。兼容的看板以 `(站点, 实体, 日期)` 匹配，站点、币种或编号类型冲突时返回 422。
 - **关联指标由模板声明**。指标对来自 `link_metric`，不再硬编码 `available`。
@@ -247,13 +243,13 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 
 ## 9. 已实现的功能与性能改进
 
-下面的历史基准使用本机虚拟环境和合成数据，对比改动前后的表现。检查脚本可重跑当前实现。
+性能基准使用合成数据。旧实现的结果来自历史记录，当前实现可用仓库检查脚本测量。
 
 ### 9.1 按日期一次聚合
 
 旧实现为每个日期和指标反复扫描两期明细，是日期数乘以指标数的重复遍历。现在 `_period_series` 每期只遍历一次，先按日期累加原始指标，再用当日汇总的分子和分母计算派生比率。日期按升序输出，零分母保留空值，缺报日继续由图表留空。 [趋势计算](../backend/analysis.py)
 
-基准为两期各 50 个 ASIN，每个 ASIN 每天一条记录，每隔 30 天设置一天零会话。`python checks/bench.py` 可复现。
+基准为两期各 50 个 ASIN，每个 ASIN 每天一条记录，每隔 30 天设置一天零会话。`python checks/bench.py` 可用相同输入测量当前代码。
 
 | 每期天数 | 每期行数 | 旧实现 | 一次聚合 |
 |---|---:|---:|---:|
@@ -268,13 +264,13 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 
 现在看板详情只带首屏需要的切片：`analysis.summary` 含实体总数、下滑数量与合计、前 2 条下滑、变化最大的 8 条（条形图）以及前 5 条加其余合计（环形图）。明细由 `POST /api/dashboards/{id}/entities` 分页读取，支持搜索、筛选和排序。
 
-| 请求 | 旧实现 | 现在 |
+| 请求 | 旧实现 | 当前实测 |
 |---|---:|---:|
-| 看板详情（含全部明细） | 18,594,007 字节 | 12,828 字节 |
+| 看板详情 | 18,594,007 字节 | 12,960 字节 |
 | 明细首页 50 条 | — | 33,031 字节 |
 | 搜索「商品 9999」 | — | 1,542 字节 |
 
-`python checks/bench_entities.py` 可复现。明细接口的约束：
+当前响应体大小来自 2026 年 12 月 3 日运行的 `python checks/bench_entities.py`。
 
 - 搜索匹配实体编号、商品名称和父 ASIN，大小写不敏感。
 - 筛选支持全部、下滑、仅本期、仅对照期；排序支持本期值、变化量、变化率、名称和编号，可正序或倒序。
@@ -282,9 +278,9 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 - 筛选和分页只作用于明细。顶部合计、图表和归因摘要仍基于两期完整报表，因此 `summary` 里的下滑数量与合计覆盖全部实体，而不是当前页。
 - 商品详情页改为按实体查询单条明细，不再依赖前端持有全量列表。
 
-探索页切换指标时调用 `POST /api/dashboards/{id}/summary` 只取该指标的图表行，明细表同步以该指标为主列。 [联动入口](../backend/main.py) · [周期读取](../backend/storage.py)
+探索页切换指标时调用 `POST /api/dashboards/{id}/summary` 取该指标的图表摘要，明细表同步以该指标为主列。摘要和明细分页复用最近一次读取的已保存看板明细。 [接口实现](../backend/main.py)
 
-联动仍会先生成两张完整看板再各自读取周期行。如果后续联动变慢，可按周期和指标增加查询；当前实现下联动只读取两期明细，未受影响。
+联动先读取两张看板来校验粒度、站点、币种和实体编号类型，再取两张看板各自的本期行参与匹配。底层 `period_rows` 载入整张看板后选出指定周期。 [联动入口](../backend/main.py) · [周期读取](../backend/storage.py)
 
 ### 9.3 CSV 导出
 
@@ -295,7 +291,7 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 - **覆盖筛选结果的所有页**。导出忽略 `limit` 与 `offset`，按当前搜索、筛选和排序导出全部命中行；界面上的「导出 CSV」按钮就位于同一组筛选控件旁。
 - **每行自带上下文**。对比导出包含两期起止日期、来源文件、周期覆盖及各指标的对照期值、本期值和变化量。库存模板额外带两期快照日期。联动导出带左右看板各自的本期起止日期和来源文件。
 - **金额用不带货币符号的十进制**，如 `1395.00`；比率写成百分比，如 `6.21%`。这样表格可以直接求和与排序。
-- **缺值是空单元格，真实零值保留 `0`**。零会话的转化率导出为空，而确实没有销量的商品导出 `0.00`。
+- **缺值是空单元格，真实零值按单位输出**。零会话的转化率导出为空，销售额和销量为零时分别导出 `0.00` 和 `0`。
 - **文本列防公式注入**。以 `=`、`+`、`-`、`@`、制表符或回车开头的标题与活动名会加一个前导单引号，表格显示不变但不会被当作公式执行。商品标题来自上传的 CSV，属于不可信输入。
 - **文件名带中文**。响应同时给出 ASCII 回退名和 `filename*=UTF-8''` 的 RFC 5987 编码名，浏览器据此显示中文文件名。
 - 文件带 UTF-8 BOM，Excel 直接打开中文不乱码；行尾为 CRLF。
@@ -307,11 +303,11 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 单期报表现在可以独立保存为**批次**，对比看板引用两个批次，因此新的一周只需上传当期文件，对照期直接从报表库选取。 [批次读写](../backend/storage.py) · [报表库界面](../frontend/src/BatchLibrary.tsx)
 
 - **批次表**。`batches` 记录模板、站点、币种、起止日期、来源文件名、行数和内容指纹，`batch_entities`／`batch_metrics` 存规范化行。看板新增 `current_batch`／`previous_batch` 记录来源，旧库通过 `_ensure_batch_columns` 补列，已有看板不受影响。
-- **内容指纹去重**。指纹对解析后的行（实体、日期、标题、父 ASIN、各指标值）排序后取 SHA-256，因此重新导出、换列序或换引号风格都会命中同一批次，而更正过数值的重报会成为新批次，不会重复累计。
-- **复用不改写历史**。由批次生成看板时把行复制进看板自己的表，批次之后被删除或更正也不影响已生成的看板。同一批次可以支撑任意多个看板。
+- **内容指纹去重**。SHA-256 指纹包含模板、站点、币种、日期范围、已明确的独立站销售口径及按实体和日期排序后的规范化行。只改列序或引号风格会复用同一批次，指标值或明确的销售口径发生变化会产生新批次。遇到旧指纹时会复核规范化内容。
+- **看板保留导入时的行**。从批次生成看板时会保存来源 ID 并复制明细。后续上传更正版本可生成新的看板，已有看板继续使用创建时的行。同一批次可供多个看板复用。
 - **兼容性在生成前校验**。批次对比检查模板、站点、币种、周期长度和先后顺序。独立站对比和多期趋势要求明确声明的销售口径一致。
 - **警告口径一致**。批次复用与直接导入共用 `comparison_warnings`，因此「仅本期出现 N 个子 ASIN」与零分母提示完全相同。
-- **界面**。「报表库」按来源和模板列出批次，选定本期和对照期后生成看板。导入页支持单期入库和两期分别入库。
+- **界面**。「报表库」按来源和模板列出批次，选定本期和对照期后生成看板。导入页可直接上传一期，也可在两期预览后保存其中一期。
 
 - **多期趋势**。`POST /api/batches/trend` 从一个结束周期向前取 4 期或 12 期**连续**报表，逐期给出总量、环比与对比最早一期的变化。趋势只读批次表，不需要先建看板。
 
@@ -323,7 +319,7 @@ Charts.tsx       ECharts 封装：Change/Composition/Compare/Trend/DualAxis
 
 - **只在连续周期上画线**。从结束周期向前走，遇到日期不连续或周期长度变化就停下，并把原因写在返回的 `notes` 里。跨过缺期连起来会让人以为中间没有中断，而实际那一周的下降可能只是没上传报表。
 - **周期不足时降级而不是报错**。请求 12 期但库里只有 6 期时，返回 6 个点并说明「只有 6 个连续周期」，因为部分趋势仍然有信息量；只有结束周期本身不存在时才返回 404。
-- **两种对比基期**。`previous` 比较相邻周期，`first` 比较最早一期。接口返回两列变化，前端切换基期时更新图表提示和表格强调列。
+- **两种对比基期**。`previous` 比较相邻周期，`first` 比较最早一期。接口返回两列变化，前端切换基期时更新图表提示和表格强调列。最早一期的指标缺值时，所有与它比较的变化留空。
 - **趋势值与看板合计同源**。趋势点走 `period_totals`，与两期看板共用 `_total` 和 `_row_metrics`，所以同一周期在趋势里和在看板里是同一个数字；`test_totals_match_the_two_period_dashboard_numbers` 守住这一点。
 - **只比同一模板、站点与币种的批次**。其他模板的批次不会混进候选集，避免把广告花费和销售额放在同一条线上。
 - **同一历史周期只显示一个批次**。所选批次作为终点，之前的周期采用最近保存的同长度版本。
